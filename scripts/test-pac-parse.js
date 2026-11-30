@@ -82,6 +82,40 @@ function run() {
   const parsedOverlap = api.parsePacToLists(packedWithExtra);
   assert(parsedOverlap.domainCount === 2, "overlap between packed and extra must not count duplicate: got " + parsedOverlap.domainCount);
 
+  // Детерминированная проверка LZP-распаковки (без зависимости от /tmp/pac-samples)
+  const sampleChunk = Array.from({ length: 105 }, (_, i) => "d" + String(i).padStart(3, "0")).join("");
+  const table = new Uint16Array(1 << 18);
+  let hash = 0, dOut = "", maskBytes = [], curMask = 0, bit = 0;
+  for (let i = 0; i < sampleChunk.length; i++) {
+    const ch = sampleChunk.charCodeAt(i);
+    if (table[hash] === ch) {
+      curMask |= (1 << bit);
+    } else {
+      table[hash] = ch;
+      dOut += String.fromCharCode(ch);
+    }
+    hash = ((hash << 7) ^ ch) & ((1 << 18) - 1);
+    bit++;
+    if (bit === 8) {
+      maskBytes.push(curMask);
+      curMask = 0;
+      bit = 0;
+    }
+  }
+  if (bit > 0) maskBytes.push(curMask);
+  const maskB64 = Buffer.from(maskBytes).toString("base64");
+  const lzpPac = `var domains = {"com": {"4": ${sampleChunk.length}}};
+var domains_lzp = ${JSON.stringify(dOut)};
+var mask_lzp = ${JSON.stringify(maskB64)};
+function FindProxyForURL(url, host){ if (isPlainHostName(host)) return "DIRECT"; return "DIRECT"; }`;
+  const lzpParsed = api.parsePacToLists(lzpPac);
+  assert(lzpParsed.packed.com["4"] === sampleChunk, "LZP decompression roundtrip mismatch");
+  assert(api.matchPacHost("d007.com", lzpParsed), "LZP unpacked domain must match");
+  assert(!api.matchPacHost("d999.com", lzpParsed), "LZP absent domain must not match");
+
+  const ipv6Ff = api.userProxyToFirefox({ type: "socks", host: "[2001:db8::1]", port: 1080 });
+  assert(ipv6Ff.host === "2001:db8::1", "userProxyToFirefox must strip IPv6 brackets, got: " + ipv6Ff.host);
+
   const code = fs.readFileSync(PAC_PARSE, "utf8");
   assert(!/\bnew Function\b/.test(code), "pac-parse must not use new Function");
   assert(!/\beval\s*\(/.test(code), "pac-parse must not use eval");

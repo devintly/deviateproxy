@@ -50,6 +50,12 @@ const collapsedReverse = api.parseList("*.dup.com\ndup.com\n");
 assert(collapsedReverse.length === 1 && collapsedReverse[0] === "*.dup.com", "order must not change the result");
 assert(api.parseList("*.example.com\n*.example.com\n").length === 1, "repeated mask stored once");
 
+// Punycode TLD и IPv4 должны сохраняться, а localhost/0.0.0.0 отбрасываться
+const extraParsed = api.parseList("site.xn--p1ai\n8.8.8.8\n0.0.0.0 localhost\n127.0.0.1\n");
+assert(extraParsed.includes("site.xn--p1ai"), "punycode TLD kept");
+assert(extraParsed.includes("8.8.8.8"), "public IPv4 kept");
+assert(!extraParsed.includes("localhost") && !extraParsed.includes("127.0.0.1"), "loopback rejected");
+
 const txt = api.ingestRemote("https://x.test/list.txt", "ok.example\n");
 assert(txt.format === "txt", "txt ingest");
 assert(txt.domains.includes("ok.example"), "txt domain");

@@ -101,37 +101,56 @@
     return withActiveProxy(list, keep);
   }
 
+  function isLocalAddr(h) {
+    return h === "localhost" || h === "127.0.0.1" || h === "::1";
+  }
+
+  function matchAuthTarget(p, hostLower, portNum, isLocal) {
+    var pH = String(p.host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    var matchHost = pH === hostLower || (isLocal && isLocalAddr(pH));
+    return matchHost && Number(p.port) === portNum;
+  }
+
   function findAuthServer(servers, config, host, port) {
-    var hostLower = String(host || "").toLowerCase();
-    var isLocal = hostLower === "localhost" || hostLower === "127.0.0.1";
-    var srv = host && port && (servers || []).find(function (p) {
-      var pH = String(p.host || "").toLowerCase();
-      var matchHost = pH === hostLower || (isLocal && (pH === "localhost" || pH === "127.0.0.1"));
-      return matchHost && Number(p.port) === port;
-    });
-    if (srv && srv.username && srv.password) return srv;
-    if (config && config.username && config.password) return config;
+    var hostLower = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    var portNum = Number(port);
+    var isLocal = isLocalAddr(hostLower);
+    if (hostLower && portNum > 0) {
+      var srv = (servers || []).find(function (p) {
+        return p && matchAuthTarget(p, hostLower, portNum, isLocal);
+      });
+      if (srv) return (srv.username || srv.password) ? srv : null;
+      if (config && (config.username || config.password) && matchAuthTarget(config, hostLower, portNum, isLocal)) {
+        return config;
+      }
+      return null;
+    }
+    if (config && (config.username || config.password)) return config;
     return null;
+  }
+
+  function formatHostPort(host, port) {
+    var h = String(host || "").trim();
+    if (h.indexOf(":") >= 0 && h.charAt(0) !== "[") h = "[" + h + "]";
+    return h + ":" + port;
   }
 
   function pacProxyString(cfg) {
     if (!cfg || !cfg.host || !cfg.port) return "DIRECT";
     var type = String(cfg.type || "socks").toLowerCase();
-    var host = String(cfg.host).trim();
-    var port = Number(cfg.port);
-    if (type === "socks" || type === "socks5") return "SOCKS5 " + host + ":" + port + "; SOCKS " + host + ":" + port + "; DIRECT";
-    if (type === "https") return "HTTPS " + host + ":" + port + "; DIRECT";
-    return "PROXY " + host + ":" + port + "; DIRECT";
+    var hp = formatHostPort(cfg.host, Number(cfg.port));
+    if (type === "socks" || type === "socks5") return "SOCKS5 " + hp + "; SOCKS " + hp + "; DIRECT";
+    if (type === "https") return "HTTPS " + hp + "; DIRECT";
+    return "PROXY " + hp + "; DIRECT";
   }
 
   function pacProbeString(p) {
     if (!p || !p.host || !p.port) return "PROXY 0.0.0.0:0";
     var type = String(p.type || "socks").toLowerCase();
-    var host = String(p.host).trim();
-    var port = Number(p.port);
-    if (type === "socks" || type === "socks5") return "SOCKS5 " + host + ":" + port + "; SOCKS " + host + ":" + port;
-    if (type === "https") return "HTTPS " + host + ":" + port;
-    return "PROXY " + host + ":" + port;
+    var hp = formatHostPort(p.host, Number(p.port));
+    if (type === "socks" || type === "socks5") return "SOCKS5 " + hp + "; SOCKS " + hp;
+    if (type === "https") return "HTTPS " + hp;
+    return "PROXY " + hp;
   }
 
   function buildProbeMap(servers) {

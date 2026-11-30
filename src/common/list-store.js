@@ -41,10 +41,10 @@
 
     // Расписание пересчитывается здесь, а не по событию storage: список правит
     // только ListStore, и фон свои же записи не перечитывает.
-    async function commitChange() {
+    async function commitChange(skipAlarm) {
       await persist();
       await onChanged();
-      await scheduleAlarm();
+      if (!skipAlarm) await scheduleAlarm();
     }
 
     function find(id) {
@@ -72,7 +72,7 @@
       });
     }
 
-    async function fetchAndStore(url, existingId, msg) {
+    async function fetchAndStore(url, existingId, msg, skipAlarm) {
       url = String(url || "").trim();
       if (!ListUpdate.validListUrl(url)) throw fail("msg_invalid_url", "Введите корректный URL");
       if (ListUpdate.findListByUrl(lists, url, existingId)) {
@@ -84,7 +84,7 @@
         var body = await download(url, meta.viaProxy);
         var item = await ingest(url, body);
         var stored = ListUpdate.commitFetchedList(lists, item, meta, url, existingId, Date.now());
-        await commitChange();
+        await commitChange(skipAlarm);
         return stored;
       } catch (e) {
         if (existingId != null) {
@@ -135,6 +135,11 @@
       } else if (msg.enabled !== undefined) {
         target.enabled = msg.enabled !== false;
       }
+      delete target.packed;
+      delete target.patterns;
+      delete target.threePart;
+      delete target.extra;
+      delete target.lastAttemptAt;
       Object.assign(target, {
         name: String(msg.name || "").trim(),
         url: "",
@@ -162,8 +167,11 @@
       target.enabled = !!enabled;
       await commitChange();
       if (target.enabled && target.url && ListUpdate.isDue(target, Date.now())) {
-        try { await fetchTask(target.url, target.id, target); }
-        catch (_) {}
+        enqueue(function () {
+          var current = find(id);
+          if (!current || !current.enabled || !current.url || !ListUpdate.isDue(current, Date.now())) return;
+          return fetchTask(current.url, current.id, current).catch(noop);
+        });
       }
     }
 
@@ -193,7 +201,7 @@
           if (!list || !list.url || list.enabled === false) continue;
           if (!all && !ListUpdate.isDue(list, Date.now())) continue;
           try {
-            await fetchAndStore(list.url, list.id, list);
+            await fetchAndStore(list.url, list.id, list, true);
             updated++;
           } catch (_) {
             failed++;
@@ -201,6 +209,7 @@
         }
       } finally {
         await afterRun();
+        await scheduleAlarm();
       }
       if (updated || all) await onUpdated();
       return { updated: updated, failed: failed };

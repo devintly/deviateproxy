@@ -45,6 +45,15 @@
     return { lines: lines, rules: rules, invalid: invalid };
   }
 
+  function countLines(text) {
+    if (!text) return 1;
+    var count = 1;
+    for (var i = 0; i < text.length; i++) {
+      if (text.charCodeAt(i) === 10) count++;
+    }
+    return count;
+  }
+
   // Текстовое поле с нумерацией строк и подсветкой ошибок: нумерация и фон
   // рисуются отдельными слоями, которые прокручиваются вместе с textarea.
   function create(options) {
@@ -54,6 +63,8 @@
     var container = options.container;
     var onChange = options.onChange;
     var invalidLines = new Set();
+    var renderedInvalid = new Set();
+    var renderedCount = 0;
     var rafId = null;
 
     function syncScroll() {
@@ -65,25 +76,60 @@
       if (gutter) gutter.scrollTop = textarea.scrollTop;
     }
 
+    function setLineInvalid(lineNum, isInvalid) {
+      var idx = lineNum - 1;
+      if (idx < 0 || idx >= renderedCount) return;
+      if (gutter && gutter.children[idx]) {
+        gutter.children[idx].classList.toggle("invalid", isInvalid);
+      }
+      if (backdrop && backdrop.children[idx]) {
+        backdrop.children[idx].classList.toggle("invalid", isInvalid);
+      }
+    }
+
     function render() {
       if (!textarea || !gutter || !backdrop) return;
-      var count = Math.max(splitLines(textarea.value).length, 1);
-      var gutterFrag = document.createDocumentFragment();
-      var backdropFrag = document.createDocumentFragment();
-      for (var i = 1; i <= count; i++) {
-        var suffix = invalidLines.has(i) ? " invalid" : "";
-        var gDiv = document.createElement("div");
-        gDiv.className = "gutter-line" + suffix;
-        gDiv.textContent = String(i);
-        gutterFrag.appendChild(gDiv);
-        var bDiv = document.createElement("div");
-        bDiv.className = "hl-line" + suffix;
-        backdropFrag.appendChild(bDiv);
+      var count = Math.max(countLines(textarea.value), 1);
+
+      if (count > renderedCount) {
+        var gutterFrag = document.createDocumentFragment();
+        var backdropFrag = document.createDocumentFragment();
+        for (var i = renderedCount + 1; i <= count; i++) {
+          var isInv = invalidLines.has(i);
+          var gDiv = document.createElement("div");
+          gDiv.className = isInv ? "gutter-line invalid" : "gutter-line";
+          gDiv.textContent = String(i);
+          gutterFrag.appendChild(gDiv);
+          var bDiv = document.createElement("div");
+          bDiv.className = isInv ? "hl-line invalid" : "hl-line";
+          backdropFrag.appendChild(bDiv);
+          if (isInv) renderedInvalid.add(i);
+        }
+        gutter.appendChild(gutterFrag);
+        backdrop.appendChild(backdropFrag);
+        renderedCount = count;
+      } else if (count < renderedCount) {
+        while (gutter.children.length > count) gutter.removeChild(gutter.lastElementChild);
+        while (backdrop.children.length > count) backdrop.removeChild(backdrop.lastElementChild);
+        renderedInvalid.forEach(function (ln) {
+          if (ln > count) renderedInvalid.delete(ln);
+        });
+        renderedCount = count;
       }
-      gutter.textContent = "";
-      gutter.appendChild(gutterFrag);
-      backdrop.textContent = "";
-      backdrop.appendChild(backdropFrag);
+
+      renderedInvalid.forEach(function (ln) {
+        if (!invalidLines.has(ln)) {
+          setLineInvalid(ln, false);
+          renderedInvalid.delete(ln);
+        }
+      });
+      invalidLines.forEach(function (ln) {
+        if (ln >= 1 && ln <= renderedCount && !renderedInvalid.has(ln)) {
+          setLineInvalid(ln, true);
+          renderedInvalid.add(ln);
+        }
+      });
+
       if (container) container.classList.toggle("has-error", invalidLines.size > 0);
       syncScroll();
     }
@@ -114,7 +160,10 @@
       textarea.addEventListener("input", function () {
         if (!onChange) return;
         if (rafId) cancelAnimationFrame(rafId);
-        rafId = requestAnimationFrame(onChange);
+        rafId = requestAnimationFrame(function () {
+          rafId = null;
+          onChange();
+        });
       });
       textarea.addEventListener("scroll", syncScroll, { passive: true });
     }

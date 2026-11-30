@@ -123,6 +123,36 @@ const sleep = delay => new Promise(resolve => setTimeout(resolve, delay));
   assert(badgeCalls.length <= 1, "badge must not be rewritten in a loop, got " + badgeCalls.length);
   assert(dnsCalls === 0, "idle badge refresh must not trigger DNS lookups, got " + dnsCalls);
 
+  // recount() должен обновлять бейдж, если изменился countEnabled(), даже когда proxied.size прежний
+  let enabledFlag = true;
+  const toggleBadgeCalls = [];
+  const toggleTracker = TabTracker.create({
+    api: {
+      runtime: { getURL: () => "chrome-extension://test/" },
+      tabs: {
+        get: () => Promise.reject(new Error("no tab")),
+        query: () => Promise.resolve([{ id: 1, url: "https://rutracker.org/" }])
+      },
+      action: { setBadgeText: opts => { toggleBadgeCalls.push(opts); return Promise.resolve(); } }
+    },
+    isProxied: host => HostRules.hostIsProxied(host, enabledFlag, maps),
+    badgeDelay: 5,
+    countEnabled: () => enabledFlag
+  });
+  toggleTracker.remember(1, "rutracker.org", true, true);
+  await toggleTracker.updateBadge(1);
+  assert(toggleBadgeCalls[toggleBadgeCalls.length - 1].text === "1", "badge shows 1 when enabled");
+  enabledFlag = false;
+  toggleTracker.recount();
+  await sleep(30);
+  assert(toggleBadgeCalls[toggleBadgeCalls.length - 1].text === "", "badge cleared on recount after disable");
+
+  // seedOpenTabs должен удалять закрытые вкладки
+  toggleTracker.remember(99, "instagram.com", true, true);
+  assert(toggleTracker.hostsOf(99).length === 1, "closed tab host present before seedOpenTabs");
+  await toggleTracker.seedOpenTabs();
+  assert(toggleTracker.hostsOf(99).length === 0, "seedOpenTabs must prune closed tabs");
+
   console.log("test-tab-seeding: ok");
 })().catch(err => {
   console.error("test-tab-seeding: FAIL", err && err.message);

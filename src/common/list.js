@@ -139,8 +139,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   saveBtn.addEventListener("click", async () => {
     const validation = validateAll();
     if (validation.hasSyntaxErrors) {
-      const invalid = validation.directParsed.invalid.concat(validation.proxyParsed.invalid);
-      flash(I18n.t("msg_invalid_rules", { lines: invalid.join(", ") }), true);
+      const unique = Array.from(new Set(validation.directParsed.invalid.concat(validation.proxyParsed.invalid)))
+        .sort((a, b) => a - b);
+      const shown = unique.slice(0, 10).join(", ") + (unique.length > 10 ? "…" : "");
+      flash(I18n.t("msg_invalid_rules", { lines: shown }), true);
       return;
     }
     if (validation.hasConflicts) {

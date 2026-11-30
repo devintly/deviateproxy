@@ -7,8 +7,13 @@
   var TABLE_LEN_BITS = 18;
   var HASH_MASK = (1 << TABLE_LEN_BITS) - 1;
 
+  var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var B64_MAP = new Int8Array(128);
+  B64_MAP.fill(-1);
+  for (var bi = 0; bi < 64; bi++) B64_MAP[B64_CHARS.charCodeAt(bi)] = bi;
+
   function isHtmlDocument(text) {
-    var t = String(text || "").replace(/^\uFEFF/, "").trim();
+    var t = String(text || "").slice(0, 2048).replace(/^\uFEFF/, "").trim();
     if (!t) return false;
     return /^<!DOCTYPE\s+html/i.test(t) || /<html[\s>]/i.test(t) || /IPFS Service Worker Gateway/i.test(t);
   }
@@ -193,56 +198,87 @@
   }
 
   function a2b(a) {
-    var b, c, d, e = {}, f = 0, g = 0, h = "", i = String.fromCharCode, j = a.length;
-    for (b = 0; 64 > b; b++) e["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".charAt(b)] = b;
-    for (c = 0; j > c; c++) {
-      for (b = e[a.charAt(c)], f = (f << 6) + b, g += 6; g >= 8;) {
-        d = 255 & f >>> (g -= 8);
-        if (d || j - 2 > c) h += i(d);
+    try {
+      if (typeof atob === "function") return atob(a);
+    } catch (e) {}
+    var f = 0, g = 0, j = a.length;
+    var out = [], buf = new Array(4096), pos = 0;
+    for (var c = 0; c < j; c++) {
+      var code = a.charCodeAt(c);
+      var b = code < 128 ? B64_MAP[code] : -1;
+      if (b < 0) continue;
+      f = (f << 6) + b;
+      g += 6;
+      if (g >= 8) {
+        g -= 8;
+        var d = 255 & (f >>> g);
+        buf[pos++] = d;
+        if (pos === 4096) {
+          out.push(String.fromCharCode.apply(null, buf));
+          pos = 0;
+        }
       }
     }
-    return h;
+    if (pos) out.push(String.fromCharCode.apply(null, buf.slice(0, pos)));
+    return out.join("");
   }
 
   function applyPatterns(s, patterns, keys) {
     if (!patterns) return s;
+    s = String(s);
     keys = keys || Object.keys(patterns);
     for (var i = 0; i < keys.length; i++) {
       var token = keys[i];
-      s = String(s).split(patterns[token]).join(token);
+      var pat = patterns[token];
+      if (s.indexOf(pat) !== -1) s = s.split(pat).join(token);
     }
     return s;
   }
 
   function createUnlzpState() {
-    return { table: new Array(1 << TABLE_LEN_BITS), hash: 0 };
+    return { table: new Uint16Array(1 << TABLE_LEN_BITS), hash: 0, dpos: 0, mpos: 0 };
   }
 
   function unlzp(d, m, lim, state) {
-    var mask = 0, maskpos = 0, dpos = 0, out = new Array(8), outpos = 0, outfinal = "";
+    var dpos = state.dpos || 0;
+    var mpos = state.mpos || 0;
+    var dLen = d.length;
+    var mLen = m.length;
+    var table = state.table;
+    var hash = state.hash;
+    var chunks = [];
+    var buf = new Uint16Array(4096);
+    var bufLen = 0;
+    var totalOut = 0;
     var c;
     for (;;) {
-      mask = m.charAt(maskpos++);
-      if (!mask) break;
-      mask = mask.charCodeAt(0);
-      outpos = 0;
+      if (mpos >= mLen) break;
+      var mask = m.charCodeAt(mpos++);
+      var outpos = 0;
       for (var i = 0; i < 8; i++) {
         if (mask & (1 << i)) {
-          c = state.table[state.hash];
+          c = table[hash];
         } else {
-          c = d.charAt(dpos++);
-          if (!c) break;
-          c = c.charCodeAt(0);
-          state.table[state.hash] = c;
+          if (dpos >= dLen) break;
+          c = d.charCodeAt(dpos++);
+          table[hash] = c;
         }
-        out[outpos++] = String.fromCharCode(c);
-        state.hash = ((state.hash << 7) ^ c) & HASH_MASK;
+        buf[bufLen++] = c;
+        outpos++;
+        if (bufLen === 4096) {
+          chunks.push(String.fromCharCode.apply(null, buf));
+          bufLen = 0;
+        }
+        hash = ((hash << 7) ^ c) & HASH_MASK;
       }
-      if (outpos === 8) outfinal += out.join("");
-      if (outfinal.length >= lim) break;
+      totalOut += outpos;
+      if (outpos === 8 && totalOut >= lim) break;
     }
-    if (outpos < 8) outfinal += out.slice(0, outpos).join("");
-    return [outfinal, dpos, maskpos];
+    if (bufLen) chunks.push(String.fromCharCode.apply(null, buf.subarray(0, bufLen)));
+    state.hash = hash;
+    state.dpos = dpos;
+    state.mpos = mpos;
+    return [chunks.length === 1 ? chunks[0] : chunks.join(""), dpos, mpos];
   }
 
   function expandLzPacked(domains, domainsLzp, maskLzp, maskPatterns) {
@@ -271,8 +307,6 @@
           if (leftover.length < totalChars) {
             var reqd = totalChars <= 8192 ? 8192 : totalChars;
             var u = unlzp(domainsLzp, maskLzp, reqd, state);
-            domainsLzp = domainsLzp.slice(u[1]);
-            maskLzp = maskLzp.slice(u[2]);
             leftover += u[0];
           }
           chunk = leftover.slice(0, totalChars);
@@ -282,7 +316,7 @@
         if (nameLen && chunk) {
           var seenChunk = Object.create(null);
           for (var cp = 0; cp + nameLen <= chunk.length; cp += nameLen) {
-            var sub = chunk.substr(cp, nameLen);
+            var sub = chunk.slice(cp, cp + nameLen);
             if (!seenChunk[sub]) {
               seenChunk[sub] = 1;
               count++;
@@ -322,7 +356,7 @@
         var len = +lens[l];
         var chunk = byLen[lens[l]];
         if (!len || typeof chunk !== "string") continue;
-        for (var p = 0; p + len <= chunk.length; p += len) names[chunk.substr(p, len)] = 1;
+        for (var p = 0; p + len <= chunk.length; p += len) names[chunk.slice(p, p + len)] = 1;
       }
     }
     return idx;
@@ -411,6 +445,7 @@
     var uniqueExtraCount = 0;
     if (expanded.count > 0 && extraList.length > 0) {
       var patKeys = maps.domainPatterns ? Object.keys(maps.domainPatterns) : null;
+      var chunkSetCache = Object.create(null);
       for (var e = 0; e < extraList.length; e++) {
         var exDom = extraList[e];
         var dot = exDom.lastIndexOf(".");
@@ -426,16 +461,30 @@
         }
         var name = exDom.slice(0, dot);
         if (maps.domainPatterns) name = applyPatterns(name, maps.domainPatterns, patKeys);
-        var chunk = byLen[String(name.length)];
+        var lenKey = String(name.length);
+        var chunk = byLen[lenKey];
         if (!chunk) {
           uniqueExtraCount++;
           continue;
         }
         var found = false;
-        for (var p = 0; p < chunk.length; p += name.length) {
-          if (chunk.substr(p, name.length) === name) {
-            found = true;
-            break;
+        if (chunk.length > name.length * 16 && typeof Set !== "undefined") {
+          var cacheKey = zone + ":" + lenKey;
+          var chunkSet = chunkSetCache[cacheKey];
+          if (!chunkSet) {
+            chunkSet = new Set();
+            for (var sp = 0; sp + name.length <= chunk.length; sp += name.length) {
+              chunkSet.add(chunk.slice(sp, sp + name.length));
+            }
+            chunkSetCache[cacheKey] = chunkSet;
+          }
+          found = chunkSet.has(name);
+        } else {
+          for (var p = 0; p < chunk.length; p += name.length) {
+            if (chunk.slice(p, p + name.length) === name) {
+              found = true;
+              break;
+            }
           }
         }
         if (!found) uniqueExtraCount++;
@@ -514,7 +563,7 @@
   function userProxyToFirefox(cfg) {
     if (!cfg || !cfg.host || !cfg.port) return { type: "direct" };
     var t = cfg.type === "socks" ? "socks" : (cfg.type === "https" ? "https" : "http");
-    var host = String(cfg.host).replace(/^\s+|\s+$/g, "");
+    var host = String(cfg.host).replace(/^\s+|\s+$/g, "").replace(/^\[|\]$/g, "");
     var port = Number(cfg.port);
     if (!host || !(port > 0 && port < 65536)) return { type: "direct" };
     var out = { type: t, host: host, port: port, failoverTimeout: 5 };

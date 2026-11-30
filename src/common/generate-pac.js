@@ -13,36 +13,62 @@
     });
   }
 
+  function hasKeys(obj) {
+    if (!obj) return false;
+    for (var k in obj) return true;
+    return false;
+  }
+
   function generatePacScript(proxyStr, maps, probeMap) {
     maps = maps || {};
-    return `var PROXY = ${JSON.stringify(proxyStr)};
-var dE = ${JSON.stringify(maps.dE || {})};
-var dS = ${JSON.stringify(maps.dS || {})};
-var dIp = ${JSON.stringify(maps.dIp || {})};
-var pE = ${JSON.stringify(maps.pE || {})};
-var pS = ${JSON.stringify(maps.pS || {})};
-var pIp = ${JSON.stringify(maps.pIp || {})};
-var pCidr = ${JSON.stringify(maps.pCidr || [])};
-var hasIpRules = Object.keys(dIp).length || Object.keys(pIp).length || pCidr.length;
-var viaProxy = ${JSON.stringify(maps.viaProxyHosts || {})};
+    var dE = maps.dE || {};
+    var dS = maps.dS || {};
+    var dIp = maps.dIp || {};
+    var pE = maps.pE || {};
+    var pS = maps.pS || {};
+    var pIp = maps.pIp || {};
+    var pCidr = maps.pCidr || [];
+    var hasDIp = hasKeys(dIp);
+    var hasPIp = hasKeys(pIp);
+    var hasDS = hasKeys(dS);
+    var hasPS = hasKeys(pS);
+    var hasIpRules = !!(hasDIp || hasPIp || pCidr.length);
+    return `function nullProto(o) {
+  if (o && Object.setPrototypeOf) Object.setPrototypeOf(o, null);
+  return o;
+}
+var PROXY = ${JSON.stringify(proxyStr)};
+var dE = nullProto(${JSON.stringify(dE)});
+var dS = nullProto(${JSON.stringify(dS)});
+var dIp = nullProto(${JSON.stringify(dIp)});
+var pE = nullProto(${JSON.stringify(pE)});
+var pS = nullProto(${JSON.stringify(pS)});
+var pIp = nullProto(${JSON.stringify(pIp)});
+var pCidr = ${JSON.stringify(pCidr)};
+var hasDS = ${hasDS};
+var hasPS = ${hasPS};
+var hasDIp = ${hasDIp};
+var hasPIp = ${hasPIp};
+var hasIpRules = ${hasIpRules};
+var viaProxy = nullProto(${JSON.stringify(maps.viaProxyHosts || {})});
 var rawPac = ${JSON.stringify(serializePacLists(maps.pPac))};
-var probeProxies = ${JSON.stringify(probeMap || {})};
+var probeProxies = nullProto(${JSON.stringify(probeMap || {})});
 
 function indexPacked(packed) {
-  var idx = {};
+  var idx = Object.create ? Object.create(null) : {};
   if (!packed) return idx;
   var zones = Object.keys(packed);
   for (var z = 0; z < zones.length; z++) {
     var zone = zones[z];
     var byLen = packed[zone];
     if (!byLen) continue;
-    var names = idx[zone] = {};
+    var names = idx[zone] = Object.create ? Object.create(null) : {};
     var lens = Object.keys(byLen);
     for (var l = 0; l < lens.length; l++) {
       var len = +lens[l];
       var chunk = byLen[lens[l]];
       if (!len || typeof chunk !== "string") continue;
-      for (var p = 0; p + len <= chunk.length; p += len) names[chunk.substr(p, len)] = 1;
+      for (var p = 0; p + len <= chunk.length; p += len) names[chunk.slice(p, p + len)] = 1;
     }
   }
   return idx;
@@ -54,7 +80,7 @@ var pacLists = rawPac.map(function(p) {
     try { threeRe = new RegExp("\\\\.(" + p.threePart + ")\\\\.[^.]+$"); } catch (e) {}
   }
   return {
-    extra: p.extra || {},
+    extra: nullProto(p.extra || {}),
     extraList: p.extra ? Object.keys(p.extra) : [],
     patterns: p.patterns,
     patKeys: p.patKeys,
@@ -65,11 +91,11 @@ var pacLists = rawPac.map(function(p) {
 
 function matchMaps(host, exact, suffix) {
   if (exact[host]) return true;
-  var parts = host.split(".");
-  var current = "";
-  for (var i = parts.length - 1; i >= 0; i--) {
-    current = "." + parts[i] + current;
-    if (suffix[current]) return true;
+  if (suffix["." + host]) return true;
+  var dot = host.indexOf(".");
+  while (dot !== -1) {
+    if (suffix[host.slice(dot)]) return true;
+    dot = host.indexOf(".", dot + 1);
   }
   return false;
 }
@@ -89,10 +115,11 @@ function matchCidrs(ipInt, cidrs) {
 
 function applyPatterns(s, patterns, keys) {
   if (!patterns) return s;
+  s = String(s);
   keys = keys || [];
   for (var i = 0; i < keys.length; i++) {
     var token = keys[i];
-    s = String(s).split(patterns[token]).join(token);
+    if (s.indexOf(patterns[token]) !== -1) s = s.split(patterns[token]).join(token);
   }
   return s;
 }
@@ -136,30 +163,31 @@ function FindProxyForURL(url, host) {
     var probeIdx = url.indexOf("__deviate_probe=");
     if (probeIdx !== -1) {
       var probeId = url.substring(probeIdx + 16).split("&")[0];
-      if (probeProxies[probeId]) return probeProxies[probeId];
+      return probeProxies[probeId] || "PROXY 0.0.0.0:0";
     }
   }
 
   if (viaProxy[host]) return PROXY;
-  if (matchMaps(host, dE, dS) || dIp[host]) return "DIRECT";
-  if (matchMaps(host, pE, pS) || pIp[host]) return PROXY;
+  if ((hasDS ? matchMaps(host, dE, dS) : dE[host]) || (hasDIp && dIp[host])) return "DIRECT";
+  if ((hasPS ? matchMaps(host, pE, pS) : pE[host]) || (hasPIp && pIp[host])) return PROXY;
 
-  if (pCidr && pCidr.length && /^(?:\\d{1,3}\\.){3}\\d{1,3}$/.test(host)) {
+  var isIpv4 = /^(?:\\d{1,3}\\.){3}\\d{1,3}$/.test(host);
+  if (pCidr.length && isIpv4) {
     if (matchCidrs(ipToInt(host), pCidr)) return PROXY;
   }
 
-  if (pacLists && pacLists.length) {
+  if (pacLists.length) {
     for (var i = 0; i < pacLists.length; i++) {
       if (matchPac(host, pacLists[i])) return PROXY;
     }
   }
 
-  if (hasIpRules && !/^(?:\\d{1,3}\\.){3}\\d{1,3}$/.test(host) && typeof dnsResolve === "function") {
+  if (hasIpRules && !isIpv4 && host.indexOf(":") === -1 && typeof dnsResolve === "function") {
     try {
       var resolved = dnsResolve(host);
       if (resolved) {
-        if (dIp[resolved]) return "DIRECT";
-        if (pIp[resolved] || (pCidr && pCidr.length && matchCidrs(ipToInt(resolved), pCidr))) return PROXY;
+        if (hasDIp && dIp[resolved]) return "DIRECT";
+        if ((hasPIp && pIp[resolved]) || (pCidr.length && matchCidrs(ipToInt(resolved), pCidr))) return PROXY;
       }
     } catch (e) {}
   }
@@ -170,12 +198,13 @@ function FindProxyForURL(url, host) {
 
   function generateProbePac(probeMap) {
     return `var probeProxies = ${JSON.stringify(probeMap || {})};
+if (Object.setPrototypeOf) Object.setPrototypeOf(probeProxies, null);
 function FindProxyForURL(url, host) {
-  if (host === "cp.cloudflare.com") {
+  if (host && host.toLowerCase() === "cp.cloudflare.com") {
     var probeIdx = url.indexOf("__deviate_probe=");
     if (probeIdx !== -1) {
       var probeId = url.substring(probeIdx + 16).split("&")[0];
-      if (probeProxies[probeId]) return probeProxies[probeId];
+      return probeProxies[probeId] || "PROXY 0.0.0.0:0";
     }
   }
   return "DIRECT";

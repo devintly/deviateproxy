@@ -13,21 +13,29 @@
   // Приём файла перетаскиванием: подсветка зоны и чтение первого файла.
   function attachDropZone(element, onText) {
     if (!element) return;
-    ["dragenter", "dragover"].forEach(function (evt) {
-      element.addEventListener(evt, function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        element.classList.add("drag-over");
-      });
+    var dragDepth = 0;
+    element.addEventListener("dragenter", function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepth++;
+      element.classList.add("drag-over");
     });
-    ["dragleave", "drop"].forEach(function (evt) {
-      element.addEventListener(evt, function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        element.classList.remove("drag-over");
-      });
+    element.addEventListener("dragover", function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      element.classList.add("drag-over");
+    });
+    element.addEventListener("dragleave", function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) element.classList.remove("drag-over");
     });
     element.addEventListener("drop", function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepth = 0;
+      element.classList.remove("drag-over");
       var dt = e.dataTransfer;
       if (dt && dt.files && dt.files.length) readAsText(dt.files[0], onText);
     });
@@ -37,6 +45,7 @@
     if (!input) return;
     input.addEventListener("change", function () {
       var file = input.files && input.files[0];
+      input.value = "";
       if (file) readAsText(file, onText);
     });
   }

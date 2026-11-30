@@ -6,11 +6,28 @@
     catch (e) { return /\.pac(\?|#|$)/i.test(String(url || "")); }
   }
 
+  var DOMAIN_RE = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i;
+  var IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+
+  function isValidIpLiteral(s) {
+    if (IPV4_RE.test(s)) return s.indexOf("0.") !== 0 && s.indexOf("127.") !== 0;
+    if (s.indexOf(":") < 0) return false;
+    var clean = s.replace(/^\[|\]$/g, "");
+    if (/[^0-9a-f:.]/i.test(clean)) return false;
+    try {
+      var u = new URL("http://[" + clean + "]/");
+      var h = u.hostname ? u.hostname.toLowerCase().replace(/^\[|\]$/g, "") : "";
+      return !!(h && h.indexOf(":") >= 0 && h !== "::1" && h !== "0:0:0:0:0:0:0:1");
+    } catch (e) {
+      return false;
+    }
+  }
+
   // Маска `*.` сохраняется в том виде, в котором её записали: для списков она
   // равносильна домену без маски, но пользователь должен видеть свой текст.
   function parseList(text) {
     var order = [];
-    var wildcards = {};
+    var wildcards = Object.create(null);
     var lines = String(text || "").split("\n");
 
     function add(value) {
@@ -27,9 +44,15 @@
       if (commentIdx >= 0) line = line.slice(0, commentIdx).trim();
       if (!line || line.charAt(0) === "!" || line.charAt(0) === "#") continue;
       var matchHosts = line.match(/^(?:0\.0\.0\.0|127\.0\.0\.1)\s+([^\s]+)/);
-      if (matchHosts) { add(matchHosts[1]); continue; }
-      if (/^(?:\*\.)?([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,}$/i.test(line)) {
+      if (matchHosts) {
+        if (DOMAIN_RE.test(matchHosts[1])) add(matchHosts[1]);
+        continue;
+      }
+      if (DOMAIN_RE.test(line)) {
         add(line);
+      } else {
+        var cleanIp = line.replace(/^\[|\]$/g, "");
+        if (isValidIpLiteral(cleanIp)) add(cleanIp);
       }
     }
 
@@ -100,7 +123,8 @@
 
   function ingestRemoteAsync(url, text, workerUrl) {
     if (!workerUrl || typeof Worker === "undefined") {
-      return Promise.resolve(ingestRemote(url, text));
+      try { return Promise.resolve(ingestRemote(url, text)); }
+      catch (e) { return Promise.reject(e); }
     }
     return new Promise(function (resolve, reject) {
       var worker;

@@ -1,7 +1,7 @@
 (function (root) {
   "use strict";
 
-  var SESSION_SAVE_DELAY_MS = 300;
+  var SESSION_SAVE_DELAY_MS = 800;
   var BADGE_BG = "#6d6f78";
   var BADGE_FG = "#ffffff";
 
@@ -91,7 +91,10 @@
     }
 
     function getUrlHost(url) {
-      if (!url) return "";
+      if (!isWebUrl(url)) return "";
+      if (HostRules && typeof HostRules.fastUrlHost === "function") {
+        return HostRules.fastUrlHost(url);
+      }
       try {
         var parsed = new URL(url);
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
@@ -109,18 +112,36 @@
       }, badgeDelay);
     }
 
-    function remember(tabId, host, knownProxied) {
-      if (tabId == null || tabId < 0 || !host || HostRules.isIgnoredHost(host)) return;
-      var canon = HostRules.canonHost(host);
-      if (!canon) return;
-      var known = hosts[tabId] && hosts[tabId].has(canon);
-      var stored = HostRules.rememberHost(hosts, tabId, canon);
-      if (!stored) return;
-      var changed = !known;
-      if (knownProxied || isProxied(stored)) {
+    function remember(tabId, host, knownProxied, skipCheck) {
+      if (tabId == null || tabId < 0 || !host) return;
+      var existingSet = hosts[tabId];
+      if (existingSet && existingSet.has(host)) {
+        if (!knownProxied) return;
+        if (proxied[tabId] && proxied[tabId].has(host)) return;
         if (!proxied[tabId]) proxied[tabId] = new Set();
-        if (!proxied[tabId].has(stored)) {
-          proxied[tabId].add(stored);
+        proxied[tabId].add(host);
+        delete badgeTextCache[tabId];
+        scheduleBadge(tabId);
+        return;
+      }
+      if (HostRules.isIgnoredHost(host)) return;
+      var canon = HostRules.canonHost(host);
+      if (!canon || HostRules.isIgnoredHost(canon)) return;
+      var set = existingSet;
+      if (!set) {
+        set = new Set();
+        hosts[tabId] = set;
+      }
+      var known = set.has(canon);
+      if (!known) {
+        if (set.size >= HostRules.TAB_HOST_LIMIT) return;
+        set.add(canon);
+      }
+      var changed = !known;
+      if (knownProxied || (!skipCheck && isProxied(canon))) {
+        if (!proxied[tabId]) proxied[tabId] = new Set();
+        if (!proxied[tabId].has(canon)) {
+          proxied[tabId].add(canon);
           changed = true;
         }
       }
@@ -185,9 +206,10 @@
       });
       var before = proxied[tabId] ? proxied[tabId].size : 0;
       proxied[tabId] = next;
+      var nextText = ProxyConfig.badgeText(countEnabled() ? next.size : 0);
       // Счётчик зависит только от количества, поэтому бейдж трогаем лишь при
-      // его изменении: иначе пересчёт сам себя вызывает по кругу.
-      if (before !== next.size) {
+      // его изменении (или при устаревшем тексте бейджа): иначе пересчёт сам себя вызывает по кругу.
+      if (before !== next.size || badgeTextCache[tabId] !== nextText) {
         delete badgeTextCache[tabId];
         scheduleBadge(tabId);
       }
@@ -223,12 +245,14 @@
       var count = proxied[tabId] ? proxied[tabId].size : 0;
       var text = ProxyConfig.badgeText(countEnabled() ? count : 0);
       if (badgeTextCache[tabId] === text) return;
-      badgeTextCache[tabId] = text;
       try {
         if (!badgeColorsReady) {
           await applyBadgeColors();
         }
         await api.action.setBadgeText({ tabId: tabId, text: text });
+        if (hosts[tabId] || targets[tabId] || text === "") {
+          badgeTextCache[tabId] = text;
+        }
       } catch (_) {}
     }
 
@@ -253,15 +277,34 @@
     async function seedOpenTabs() {
       try {
         var tabs = await api.tabs.query({});
-        (tabs || []).forEach(function (tab) {
-          if (tab && tab.id != null && tab.url) seed(tab.id, tab.url);
+        if (!Array.isArray(tabs)) return;
+        var openIds = new Set();
+        tabs.forEach(function (tab) {
+          if (tab && tab.id != null && tab.id >= 0) {
+            openIds.add(tab.id);
+            if (tab.url) seed(tab.id, tab.url);
+          }
         });
+        var pruned = false;
+        Object.keys(hosts).forEach(function (idStr) {
+          var id = Number(idStr);
+          if (!openIds.has(id)) {
+            delete hosts[idStr];
+            delete proxied[idStr];
+            delete apexes[idStr];
+            delete targets[idStr];
+            delete badgeTextCache[idStr];
+            pruned = true;
+          }
+        });
+        if (pruned) persistSession();
       } catch (_) {}
     }
 
     // Общая реакция на tabs.onUpdated: следит за сменой сайта во вкладке,
     // чтобы список доменов и счётчик не смешивали разные сайты.
     function handleTabUpdate(tabId, change, tab) {
+      if (tabId == null || tabId < 0) return;
       var explicitUrl = (change && change.url) || (tab && tab.pendingUrl) || "";
       if (isWebUrl(explicitUrl)) {
         targets[tabId] = explicitUrl;

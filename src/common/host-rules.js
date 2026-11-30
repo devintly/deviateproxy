@@ -19,8 +19,46 @@
     return null;
   }
 
+  function fastUrlHost(url) {
+    if (typeof url !== "string" || !url) return "";
+    var schemeEnd = url.indexOf("://");
+    if (schemeEnd < 2 || schemeEnd > 5) return "";
+    var scheme = url.slice(0, schemeEnd).toLowerCase();
+    if (scheme !== "http" && scheme !== "https" && scheme !== "ws" && scheme !== "wss") return "";
+    var start = schemeEnd + 3;
+    var len = url.length;
+    if (start >= len) return "";
+    var hasUpper = false;
+    var i = start;
+    for (; i < len; i++) {
+      var code = url.charCodeAt(i);
+      if (code === 47 || code === 63 || code === 35) break; // / ? #
+      if (code === 58) { // :
+        var p = i + 1;
+        for (; p < len; p++) {
+          var pc = url.charCodeAt(p);
+          if (pc === 47 || pc === 63 || pc === 35) break;
+          if (pc < 48 || pc > 57) {
+            try { return new URL(url).hostname.toLowerCase(); } catch (e) { return ""; }
+          }
+        }
+        break;
+      }
+      if (code === 64 || code === 91 || code === 92 || code > 127) { // @ [ \ non-ASCII
+        try { return new URL(url).hostname.toLowerCase(); } catch (e) { return ""; }
+      }
+      if (code >= 65 && code <= 90) hasUpper = true;
+    }
+    if (i <= start) return "";
+    var host = url.slice(start, i);
+    return hasUpper ? host.toLowerCase() : host;
+  }
+
   function normalizeIpv6(value) {
-    var raw = String(value || "").replace(/^\[|\]$/g, "");
+    if (typeof value !== "string" || value.indexOf(":") < 0) return "";
+    var raw = value.charCodeAt(0) === 91 && value.charCodeAt(value.length - 1) === 93
+      ? value.slice(1, -1)
+      : value.replace(/^\[|\]$/g, "");
     if (raw.indexOf(":") < 0 || /[^0-9a-f:.]/i.test(raw)) return "";
     try {
       var host = new URL("http://[" + raw + "]/").hostname;
@@ -31,15 +69,26 @@
   }
 
   function isIpHost(h) {
-    h = String(h || "").replace(/^\*\./, "");
+    if (typeof h !== "string") h = String(h || "");
+    if (h.charCodeAt(0) === 42 && h.charCodeAt(1) === 46) h = h.slice(2);
     return IPV4_RE.test(h) || !!normalizeIpv6(h);
   }
 
   function isIgnoredHost(h) {
-    h = String(h || "").trim().toLowerCase().replace(/^\*\./, "").replace(/^\[|\]$/g, "");
     if (!h) return true;
+    if (typeof h !== "string") h = String(h);
+    var first = h.charCodeAt(0);
+    var last = h.charCodeAt(h.length - 1);
+    if (first <= 32 || last <= 32 || first === 42 || first === 91) {
+      h = h.trim().toLowerCase().replace(/^\*\./, "").replace(/^\[|\]$/g, "");
+      if (!h) return true;
+    } else {
+      h = h.toLowerCase();
+    }
     if (h === "localhost" || h === "0.0.0.0" || h === "::1" || h === "0:0:0:0:0:0:0:1") return true;
-    if (h === "127.0.0.1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+    if (h.charCodeAt(0) === 49 && h.indexOf("127.") === 0) {
+      return h === "127.0.0.1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+    }
     return false;
   }
 
@@ -68,16 +117,21 @@
     h = String(h || "").trim();
     if (h.indexOf("*.") === 0) h = h.slice(2);
     if (!h || /\s/.test(h) || /[^\x00-\x7F]/.test(h)) return false;
-    if (isIpHost(h)) return true;
+    if (IPV4_RE.test(h) || normalizeIpv6(h)) return true;
     if (/^\d+(?:\.\d+){3}$/.test(h)) return false;
     if (!/^[a-z0-9.-]+$/i.test(h)) return false;
     if (h.length > 253 || h.indexOf(".") < 0 || h.indexOf("..") >= 0) return false;
-    var validLabels = h.split(".").every(function (label) {
-      return label.length > 0 && label.length <= 63 &&
-        /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label);
-    });
-    if (!validLabels) return false;
-    return hasValidTld(h);
+    var parts = h.split(".");
+    if (parts.length < 2) return false;
+    for (var i = 0; i < parts.length; i++) {
+      var label = parts[i];
+      if (!label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label)) return false;
+    }
+    var td = getTldData();
+    if (td && typeof td.hasTld === "function") {
+      return td.hasTld(parts[parts.length - 1].toLowerCase());
+    }
+    return true;
   }
 
   // Нормализация вызывается миллионы раз при пересборке карт и отрисовке
@@ -111,104 +165,124 @@
     var wild = s.indexOf("*.") === 0;
     if (wild) s = s.slice(2);
     s = s.replace(/^\.+|\.+$/g, "");
-    var ipv6 = normalizeIpv6(s);
-    if (ipv6) return ipv6;
-    if (!s || !isAcceptableHost(s)) return "";
-    if (isIpHost(s)) return s;
+    if (!s) return "";
+    if (s.indexOf(":") >= 0) {
+      var ipv6 = normalizeIpv6(s);
+      if (ipv6) return ipv6;
+    }
+    if (IPV4_RE.test(s)) return s;
+    if (!isAcceptableHost(s)) return "";
     return wild ? "*." + s : s;
   }
 
   function canonHost(host) {
-    host = String(host || "").toLowerCase();
     if (!host) return "";
-    var ipv6 = normalizeIpv6(host);
-    if (ipv6) return ipv6;
+    host = String(host).toLowerCase();
+    if (host.indexOf(":") >= 0) {
+      var ipv6 = normalizeIpv6(host);
+      if (ipv6) return ipv6;
+    }
     if (host.charCodeAt(host.length - 1) === 46) host = host.slice(0, -1);
     if (host.charCodeAt(0) === 46) host = host.slice(1);
     return host;
   }
 
   function addHostRules(rules, exact, suffix, ipMap) {
-    (rules || []).forEach(function (r) {
-      r = normalizeRule(r);
-      if (!r) return;
+    var arr = rules || [];
+    for (var i = 0; i < arr.length; i++) {
+      var r = normalizeRule(arr[i]);
+      if (!r) continue;
       var wild = r.indexOf("*.") === 0;
       var host = wild ? r.slice(2) : r;
-      if (!host) return;
+      if (!host) continue;
       if (isIpHost(host)) {
         exact[host] = 1;
         if (ipMap && IPV4_RE.test(host)) ipMap[host] = 1;
-        return;
+        continue;
       }
       if (wild) suffix["." + host] = 1;
       else exact[host] = 1;
-    });
+    }
   }
 
   function addListTargets(list, exact, suffix, ipMap, cidrs) {
-    (list.domains || []).forEach(function (d) {
+    var domains = list.domains || [];
+    for (var i = 0; i < domains.length; i++) {
       // Домены списка уникальны и встречаются один раз, поэтому кэш обходится:
       // иначе сотни тысяч записей вытеснят правила пользователя.
-      d = computeNormalizedRule(d);
-      if (!d) return;
-      if (d.indexOf("*.") === 0) suffix["." + d.slice(2)] = 1;
-      else {
+      var d = computeNormalizedRule(domains[i]);
+      if (!d) continue;
+      if (d.indexOf("*.") === 0) {
+        suffix["." + d.slice(2)] = 1;
+      } else if (isIpHost(d)) {
         exact[d] = 1;
+        if (ipMap && IPV4_RE.test(d)) ipMap[d] = 1;
+      } else {
         suffix["." + d] = 1;
       }
-    });
-    (list.ips || []).forEach(function (ip) {
-      ip = String(ip || "").trim();
+    }
+    var ips = list.ips || [];
+    for (var j = 0; j < ips.length; j++) {
+      var ip = String(ips[j] || "").trim();
       if (IPV4_RE.test(ip)) ipMap[ip] = 1;
-    });
+    }
     var PP = getPacParse();
     var compiled = PP ? PP.compileCidrs(list.cidrs) : [];
-    for (var i = 0; i < compiled.length; i++) cidrs.push(compiled[i]);
+    for (var k = 0; k < compiled.length; k++) cidrs.push(compiled[k]);
   }
 
   function assignMap(dst, src) {
     for (var k in src) dst[k] = src[k];
   }
 
+  function hasKeys(obj) {
+    for (var k in obj) return true;
+    return false;
+  }
+
   function matchMaps(host, exact, suffix) {
     if (!host) return false;
     host = host.toLowerCase();
     if (exact[host]) return true;
-    var parts = host.split(".");
-    var current = "";
-    for (var i = parts.length - 1; i >= 0; i--) {
-      current = "." + parts[i] + current;
-      if (suffix[current]) return true;
+    if (suffix["." + host]) return true;
+    var dot = host.indexOf(".");
+    while (dot !== -1) {
+      if (suffix[host.slice(dot)]) return true;
+      dot = host.indexOf(".", dot + 1);
     }
     return false;
   }
 
-  function ruleMatchesHost(host, rule) {
-    host = canonHost(host);
-    rule = normalizeRule(rule);
-    if (!host || !rule) return false;
-    if (rule.indexOf("*.") === 0) {
-      var base = rule.slice(2);
-      return host === base || host.length > base.length && host.slice(-base.length - 1) === "." + base;
+  function matchNormalizedRule(host, normalized) {
+    if (!host || !normalized) return false;
+    if (normalized.indexOf("*.") === 0) {
+      var base = normalized.slice(2);
+      return host === base || (host.length > base.length && host.slice(-base.length - 1) === "." + base);
     }
-    return host === rule;
+    return host === normalized;
+  }
+
+  function ruleMatchesHost(host, rule) {
+    return matchNormalizedRule(canonHost(host), normalizeRule(rule));
   }
 
   function coveringRule(host, proxyRules, directRules) {
     host = canonHost(host);
     var best = { action: "", rule: "" };
+    if (!host) return best;
     var bestLen = -1;
     function consider(list, action) {
-      (list || []).forEach(function (rule) {
-        var normalized = normalizeRule(rule);
-        if (!normalized || !ruleMatchesHost(host, normalized)) return;
-        var base = normalized.replace(/^\*\./, "");
-        if (base === host) return;
+      var arr = list || [];
+      for (var i = 0; i < arr.length; i++) {
+        var normalized = normalizeRule(arr[i]);
+        if (!normalized || !matchNormalizedRule(host, normalized)) continue;
+        var base = normalized.indexOf("*.") === 0 ? normalized.slice(2) : normalized;
+        if (base === host) continue;
         if (base.length > bestLen || (base.length === bestLen && action === "direct")) {
           bestLen = base.length;
           best = { action: action, rule: normalized };
         }
-      });
+      }
     }
     consider(proxyRules, "proxy");
     consider(directRules, "direct");
@@ -256,7 +330,10 @@
     usedKeys.push(key);
     var hit = listCompileCache.get(key);
     if (hit) return hit;
-    var exact = {}, suffix = {}, ip = {}, cidr = [];
+    var exact = Object.create(null);
+    var suffix = Object.create(null);
+    var ip = Object.create(null);
+    var cidr = [];
     var pac = null;
     var targets = list;
     var PP = getPacParse();
@@ -274,8 +351,9 @@
   // выбрасываются сразу после пересборки.
   function pruneListCache(usedKeys) {
     if (listCompileCache.size <= usedKeys.length) return;
+    var usedSet = new Set(usedKeys);
     listCompileCache.forEach(function (value, key) {
-      if (usedKeys.indexOf(key) < 0) listCompileCache.delete(key);
+      if (!usedSet.has(key)) listCompileCache.delete(key);
     });
   }
 
@@ -299,13 +377,25 @@
 
   function rebuildMaps(proxyRules, directRules, proxyLists) {
     var signature = mapsSignature(proxyRules, directRules, proxyLists);
-    if (lastMaps && lastMaps.signature === signature) return lastMaps;
+    if (lastMaps && lastMaps.signature === signature) {
+      var enabledIdx = 0;
+      var allLists = proxyLists || [];
+      for (var li = 0; li < allLists.length; li++) {
+        var curList = allLists[li];
+        if (!curList || curList.enabled === false) continue;
+        if (lastMaps.compiledLists[enabledIdx]) {
+          lastMaps.compiledLists[enabledIdx].list = curList;
+        }
+        enabledIdx++;
+      }
+      return lastMaps;
+    }
 
-    var pE = {}, pS = {}, dE = {}, dS = {};
-    var pIp = {}, dIp = {}, pCidr = [];
+    var pE = Object.create(null), pS = Object.create(null), dE = Object.create(null), dS = Object.create(null);
+    var pIp = Object.create(null), dIp = Object.create(null), pCidr = [];
     var pPac = [];
     var compiledLists = [];
-    var viaProxyHosts = {};
+    var viaProxyHosts = Object.create(null);
     var usedKeys = [];
 
     addHostRules(proxyRules, pE, pS, pIp);
@@ -314,10 +404,8 @@
     (proxyLists || []).forEach(function (list) {
       if (!list || list.enabled === false) return;
       if (list.viaProxy && list.url) {
-        try {
-          var u = new URL(list.url);
-          if (u.hostname) viaProxyHosts[u.hostname.toLowerCase()] = 1;
-        } catch (e) {}
+        var vHost = fastUrlHost(list.url);
+        if (vHost) viaProxyHosts[vHost] = 1;
       }
       var compiled = compileList(list, usedKeys);
       if (compiled.pac) pPac.push(compiled.pac);
@@ -341,6 +429,10 @@
       signature: signature,
       pE: pE, pS: pS, dE: dE, dS: dS,
       pIp: pIp, dIp: dIp, pCidr: pCidr, pPac: pPac,
+      hasDS: hasKeys(dS),
+      hasPS: hasKeys(pS),
+      hasDIp: hasKeys(dIp),
+      hasPIp: hasKeys(pIp) || pCidr.length > 0,
       compiledLists: compiledLists,
       viaProxyHosts: viaProxyHosts
     };
@@ -348,15 +440,24 @@
   }
 
   function isDirectHost(host, maps) {
-    if (matchMaps(host, maps.dE, maps.dS)) return true;
+    if (maps.hasDS === false) {
+      if (maps.dE[host.toLowerCase()]) return true;
+    } else if (matchMaps(host, maps.dE, maps.dS)) {
+      return true;
+    }
+    if (maps.hasDIp === false) return false;
     var PP = getPacParse();
     return !!(PP && PP.matchIpLiteral(host, maps.dIp, []));
   }
 
   function isProxiedHost(host, maps) {
-    if (matchMaps(host, maps.pE, maps.pS)) return true;
+    if (maps.hasPS === false) {
+      if (maps.pE[host.toLowerCase()]) return true;
+    } else if (matchMaps(host, maps.pE, maps.pS)) {
+      return true;
+    }
     var PP = getPacParse();
-    if (PP && PP.matchIpLiteral(host, maps.pIp, maps.pCidr)) return true;
+    if (maps.hasPIp !== false && PP && PP.matchIpLiteral(host, maps.pIp, maps.pCidr)) return true;
     var pacs = maps.pPac || [];
     for (var i = 0; i < pacs.length; i++) {
       if (PP && PP.matchPacHost(host, pacs[i])) return true;
@@ -451,7 +552,7 @@
 
   // Точное правило не нужно, если тот же хост уже покрыт правилом с поддоменами.
   function pruneRedundant(rules) {
-    var wildHosts = {};
+    var wildHosts = Object.create(null);
     (rules || []).forEach(function (r) {
       if (String(r).indexOf("*.") === 0) wildHosts[ruleHost(r)] = 1;
     });
@@ -503,31 +604,25 @@
     });
 
     var uniqueSubs = Array.from(subHostsSet);
-    var candidateParents = [apex].concat(uniqueSubs);
-    var nodeMap = {};
+    var nodeMap = Object.create(null);
     uniqueSubs.forEach(function (h) {
       nodeMap[h] = { host: h, children: [] };
     });
     var roots = [];
     uniqueSubs.forEach(function (h) {
-      var bestParent = apex;
-      var bestLen = apex.length;
-      candidateParents.forEach(function (p) {
-        if (p === h) return;
-        if (h.length > p.length && h.endsWith("." + p)) {
-          if (p.length > bestLen) {
-            bestParent = p;
-            bestLen = p.length;
-          }
+      var parentNode = null;
+      var dot = h.indexOf(".");
+      while (dot !== -1) {
+        var suffix = h.slice(dot + 1);
+        if (suffix === apex) break;
+        if (nodeMap[suffix]) {
+          parentNode = nodeMap[suffix];
+          break;
         }
-      });
-      if (bestParent === apex) {
-        roots.push(nodeMap[h]);
-      } else {
-        var parentNode = nodeMap[bestParent];
-        if (parentNode) parentNode.children.push(nodeMap[h]);
-        else roots.push(nodeMap[h]);
+        dot = h.indexOf(".", dot + 1);
       }
+      if (parentNode) parentNode.children.push(nodeMap[h]);
+      else roots.push(nodeMap[h]);
     });
     function isWww(h) {
       return typeof h === "string" && (h.indexOf("www.") === 0 || h === "www");
@@ -549,6 +644,7 @@
 
   var api = {
     TAB_HOST_LIMIT: TAB_HOST_LIMIT,
+    fastUrlHost: fastUrlHost,
     isIpHost: isIpHost,
     isIgnoredHost: isIgnoredHost,
     hasValidTld: hasValidTld,

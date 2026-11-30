@@ -394,17 +394,23 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   function paintStatusEl(el, st, title) {
     if (!el || !st) return;
-    el.textContent = "";
-    const mark = document.createElement("span");
-    mark.className = `status-mark ${st.tone || ""}`;
-    (st.icons || []).forEach(name => {
-      const svg = createSvg(SVGS[name]);
-      if (svg) mark.appendChild(svg);
-    });
-    el.appendChild(mark);
     const label = title || st.title;
-    el.title = label;
-    el.setAttribute("aria-label", label);
+    const statusKey = `${st.tone || ""}|${(st.icons || []).join(",")}`;
+    if (el._statusKey !== statusKey) {
+      el._statusKey = statusKey;
+      el.textContent = "";
+      const mark = document.createElement("span");
+      mark.className = `status-mark ${st.tone || ""}`;
+      (st.icons || []).forEach(name => {
+        const svg = createSvg(SVGS[name]);
+        if (svg) mark.appendChild(svg);
+      });
+      el.appendChild(mark);
+    }
+    if (el.title !== label) {
+      el.title = label;
+      el.setAttribute("aria-label", label);
+    }
   }
   function paintHostStatus(el, host, covers, overlay) {
     const st = statusForHost(host, covers, overlay);
@@ -495,6 +501,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     }, 400);
   }
 
+  function invalidHostHint(trimmed) {
+    if (!trimmed) return I18n.t("hint_empty_rule");
+    if (/\s/.test(trimmed)) return I18n.t("hint_no_spaces");
+    if (hasNonLatin(trimmed)) return I18n.t("hint_latin_only");
+    let cand = trimmed.toLowerCase();
+    if (/^https?:\/\//.test(cand)) {
+      try { cand = new URL(cand).hostname; } catch (_) { cand = ""; }
+    } else {
+      cand = cand.replace(/\/.*$/, "").replace(/:\d+$/, "");
+    }
+    if (cand.startsWith("*.")) cand = cand.slice(2);
+    cand = cand.replace(/^\.+|\.+$/g, "");
+    if (cand && !isIpHost(cand) && cand.indexOf(".") >= 0 && /^[a-z0-9.-]+$/i.test(cand) && cand.indexOf("..") < 0 &&
+        HostRules.hasValidTld && !HostRules.hasValidTld(cand)) {
+      return I18n.t("hint_invalid_tld");
+    }
+    return I18n.t("hint_dot_required");
+  }
+
   function refreshToggleBtn() {
     const raw = els.domainInput.value;
     const trimmed = raw.trim();
@@ -522,11 +547,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (trimmed && !rule) {
       if (inputWrap) inputWrap.classList.add("invalid");
       els.rulesStatus.style.color = "#ff6b6b";
-      let msg = hintDot;
-      if (/\s/.test(trimmed)) msg = hintSpace;
-      else if (hasNonLatin(trimmed)) msg = hintLatin;
-      else if (h && !isIp && h.indexOf(".") >= 0 && HostRules.hasValidTld && !HostRules.hasValidTld(h)) msg = hintTld;
-      els.rulesStatus.textContent = msg;
+      els.rulesStatus.textContent = invalidHostHint(trimmed);
     } else {
       if (inputWrap) inputWrap.classList.remove("invalid");
       if (cur === hintSpace || cur === hintLatin || cur === hintDot || cur === hintTld) {
@@ -624,8 +645,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     let total = 0, shown = 0;
     container.querySelectorAll(itemsSel).forEach(el => {
       total++;
-      const hay = el.getAttribute("data-search") || el.textContent || "";
-      const ok = !q || foldSearch(hay).indexOf(q) >= 0;
+      let hay = el._foldedSearch;
+      if (hay === undefined) {
+        hay = foldSearch(el.getAttribute("data-search") || el.textContent || "");
+        el._foldedSearch = hay;
+      }
+      const ok = !q || hay.indexOf(q) >= 0;
       el.style.display = ok ? "" : "none";
       if (ok) shown++;
     });
@@ -760,12 +785,12 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function renderDomainsList(domains, covers) {
     els.domainsList.textContent = "";
-    const uniq = [];
+    const uniqSet = new Set();
     (domains || []).forEach(d => {
       const h = String(d || "").trim().toLowerCase();
-      if (h && !HostRules.isIgnoredHost(h) && uniq.indexOf(h) < 0) uniq.push(h);
+      if (h && !HostRules.isIgnoredHost(h)) uniqSet.add(h);
     });
-    uniq.sort();
+    const uniq = Array.from(uniqSet).sort();
     if (!uniq.length) {
       filterDomainsList();
       return;
@@ -951,6 +976,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const pageHostKey = (pageHost || "").toLowerCase();
     const pageApexKey = (pageApex || (pageHostKey ? apexDomain(pageHostKey) || pageHostKey : "")).toLowerCase();
 
+    const frag = document.createDocumentFragment();
     if (!showDomainTree) {
       // Flat list mode: sort pageHost first, then by apex domain, then subdomains left-to-right
       const sorted = uniq.slice().sort((a, b) => {
@@ -975,7 +1001,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         item.dataset.search = host;
         const apex = apexDomain(host) || host;
         renderDomainNode(item, host, "host", apex, 0, true, []);
-        els.domainsList.appendChild(item);
+        frag.appendChild(item);
       });
     } else {
       // Tree mode: hierarchical structure grouped by apex
@@ -1000,13 +1026,13 @@ document.addEventListener("DOMContentLoaded", async () => {
         });
         const item = document.createElement("div");
         item.className = "domain-item";
-        const searchBits = [apex];
+        const searchBits = new Set([apex]);
         if (isIpHost(apex)) {
           renderDomainNode(item, normalize(apex), "apex", apex, 0, true, []);
         } else {
           const tree = buildDomainTree(hosts, apex);
           function addTreeSearchBits(node) {
-            searchBits.push(node.host);
+            searchBits.add(node.host);
             node.children.forEach(addTreeSearchBits);
           }
           tree.forEach(addTreeSearchBits);
@@ -1015,11 +1041,12 @@ document.addEventListener("DOMContentLoaded", async () => {
             apexNode.classList.add("expanded");
           }
         }
-        hosts.forEach(h => { if (searchBits.indexOf(h) < 0) searchBits.push(h); });
-        item.dataset.search = searchBits.join(" ");
-        els.domainsList.appendChild(item);
+        hosts.forEach(h => searchBits.add(h));
+        item.dataset.search = Array.from(searchBits).join(" ");
+        frag.appendChild(item);
       });
     }
+    els.domainsList.appendChild(frag);
 
     refreshAllDomainLines();
     filterDomainsList();
@@ -1077,15 +1104,26 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!domainsPanelOpen) return;
     const domains = await fetchTabDomains();
     lastFetchedDomains = domains;
-    const hosts = [];
+    const hostSet = new Set();
     (domains || []).forEach(d => {
       const h = String(d || "").trim().toLowerCase();
       if (!h) return;
-      hosts.push(h);
-      const a = apexDomain(h);
-      if (a && a !== h) hosts.push(a);
+      hostSet.add(h);
+      if (!isIpHost(h)) {
+        const a = apexDomain(h);
+        if (a && a !== h) {
+          hostSet.add(a);
+          let dot = h.indexOf(".");
+          while (dot !== -1) {
+            const parent = h.slice(dot + 1);
+            if (parent.length <= a.length) break;
+            hostSet.add(parent);
+            dot = h.indexOf(".", dot + 1);
+          }
+        }
+      }
     });
-    domainCovers = await requestCoverMany(hosts);
+    domainCovers = await requestCoverMany(Array.from(hostSet));
     renderDomainsList(domains, domainCovers);
   }
 
@@ -1162,6 +1200,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function renderProxies() {
     els.pCont.textContent = "";
+    const frag = document.createDocumentFragment();
     currentProxies.forEach(p => {
       const card = document.createElement("div");
       card.className = `list-card proxy-item${p.enabled ? " active" : ""}`;
@@ -1250,8 +1289,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         pingEl.addEventListener("click", (e) => e.stopPropagation());
       }
 
-      els.pCont.appendChild(card);
+      frag.appendChild(card);
     });
+    els.pCont.appendChild(frag);
     filterProxies();
   }
 
@@ -1314,6 +1354,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function renderLists() {
     els.lCont.textContent = "";
+    const frag = document.createDocumentFragment();
     currentLists.forEach(l => {
       const isEnabled = l.enabled !== false;
       const card = document.createElement("div");
@@ -1439,21 +1480,24 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       refreshBtn.addEventListener("click", () => refreshOneList(l.id, refreshBtn));
       editBtn.addEventListener("click", () => openListForm(l));
-      els.lCont.appendChild(card);
+      frag.appendChild(card);
     });
+    els.lCont.appendChild(frag);
     filterLists();
   }
 
   const canonListUrl = ListUpdate.canonListUrl;
 
-  async function showListsMain() {
+  async function showListsMain(skipRead) {
     editingListId = null;
     els.listsForm.style.display = "none";
     els.listsMain.style.display = "flex";
-    try {
-      const st = await browser.storage.local.get("proxyLists");
-      if (st && Array.isArray(st.proxyLists)) currentLists = st.proxyLists;
-    } catch (_) {}
+    if (!skipRead) {
+      try {
+        const st = await browser.storage.local.get("proxyLists");
+        if (st && Array.isArray(st.proxyLists)) currentLists = st.proxyLists;
+      } catch (_) {}
+    }
     renderLists();
     saveFormDraft();
   }
@@ -1521,7 +1565,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
   }
 
+  let draftSaveTimer = null;
+
   function saveFormDraft() {
+    if (draftSaveTimer) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
     if (isRestoringDraft) return;
     const draft = getDraftState();
     if (draft) {
@@ -1531,7 +1581,20 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  function scheduleSaveFormDraft() {
+    if (isRestoringDraft) return;
+    if (draftSaveTimer) clearTimeout(draftSaveTimer);
+    draftSaveTimer = setTimeout(() => {
+      draftSaveTimer = null;
+      saveFormDraft();
+    }, 250);
+  }
+
   function clearFormDraft() {
+    if (draftSaveTimer) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
     browser.storage.local.remove("popupUiDraft").catch(() => {});
   }
 
@@ -1619,8 +1682,32 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  async function fetchProxyControlStatus() {
+    try {
+      const res = await browser.runtime.sendMessage({ action: "checkProxyControl" });
+      if (res && typeof res.isBlocked === "boolean") return res.isBlocked;
+    } catch (_) {}
+    if (browser.proxy && browser.proxy.settings && typeof browser.proxy.settings.get === "function") {
+      try {
+        const settings = await new Promise(resolve => {
+          browser.proxy.settings.get({ incognito: false }, s => {
+            const err = browser.runtime && browser.runtime.lastError;
+            resolve(err ? null : s);
+          });
+        });
+        return ProxyConfig.isProxyControlBlocked((settings && settings.levelOfControl) || "");
+      } catch (_) {}
+    }
+    return false;
+  }
+
   async function loadState() {
-    const res = await browser.storage.local.get(["proxyConfig", "proxyServers", "proxyRules", "directRules", "proxyLists", "extensionEnabled", "proxyApplyError", "proxyApplyErrorCode", "popupUiDraft"]);
+    const [res, tab, permGranted, conflictBlocked] = await Promise.all([
+      browser.storage.local.get(["proxyConfig", "proxyServers", "proxyRules", "directRules", "proxyLists", "extensionEnabled", "proxyApplyError", "proxyApplyErrorCode", "popupUiDraft"]),
+      queryActiveTab().catch(() => null),
+      ProxyConfig.hasHostPermissions(browser).catch(() => true),
+      fetchProxyControlStatus().catch(() => false)
+    ]);
     currentRules = Array.isArray(res.proxyRules) ? res.proxyRules : [];
     currentDirect = Array.isArray(res.directRules) ? res.directRules : [];
     currentLists = Array.isArray(res.proxyLists) ? res.proxyLists : [];
@@ -1630,7 +1717,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     refreshPowerBtn();
     renderLists();
     try {
-      const tab = await queryActiveTab();
       if (tab) {
         activeTab = tab;
         let host = "";
@@ -1757,62 +1843,50 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
 
-    await syncHostAccessBanner();
-    await checkProxyConflict();
+    applyHostAccessState(permGranted);
+    applyProxyConflictState(conflictBlocked);
     if (res.proxyApplyError || res.proxyApplyErrorCode) flashError(res.proxyApplyError, res.proxyApplyErrorCode);
   }
 
-  async function syncHostAccessBanner() {
-    try {
-      hostAccessGranted = await ProxyConfig.hasHostPermissions(browser);
-    } catch (_) {
-      hostAccessGranted = true;
-    }
+  function applyHostAccessState(granted) {
+    hostAccessGranted = !!granted;
     if (els.hostAccessBanner) {
       els.hostAccessBanner.style.display = hostAccessGranted ? "none" : "flex";
     }
     refreshPowerBtn();
   }
 
+  async function syncHostAccessBanner() {
+    let granted = true;
+    try {
+      granted = await ProxyConfig.hasHostPermissions(browser);
+    } catch (_) {
+      granted = true;
+    }
+    applyHostAccessState(granted);
+  }
+
+  async function applyProxyConflictState(blocked) {
+    const wasBlocked = isConflictBlocked;
+    isConflictBlocked = !!blocked;
+    if (els.conflictBanner) {
+      els.conflictBanner.style.display = isConflictBlocked ? "flex" : "none";
+    }
+    if (isConflictBlocked) {
+      if (extensionEnabled) extensionEnabled = false;
+      refreshPowerBtn();
+    } else if (wasBlocked) {
+      const st = await browser.storage.local.get(["extensionEnabled"]);
+      extensionEnabled = !!st.extensionEnabled && hasConfiguredProxy();
+      refreshPowerBtn();
+      refreshIcon();
+    }
+  }
+
   async function checkProxyConflict() {
     try {
-      let blocked = false;
-
-      try {
-        const res = await browser.runtime.sendMessage({ action: "checkProxyControl" });
-        if (res && typeof res.isBlocked === "boolean") {
-          blocked = res.isBlocked;
-        }
-      } catch (_) {
-        if (browser.proxy && browser.proxy.settings && typeof browser.proxy.settings.get === "function") {
-          try {
-            const settings = await new Promise(resolve => {
-              browser.proxy.settings.get({ incognito: false }, s => {
-                const err = browser.runtime && browser.runtime.lastError;
-                resolve(err ? null : s);
-              });
-            });
-            blocked = ProxyConfig.isProxyControlBlocked((settings && settings.levelOfControl) || "");
-          } catch (_) {}
-        }
-      }
-
-      const wasBlocked = isConflictBlocked;
-      isConflictBlocked = blocked;
-      if (els.conflictBanner) {
-        els.conflictBanner.style.display = blocked ? "flex" : "none";
-      }
-      if (blocked) {
-        if (extensionEnabled) {
-          extensionEnabled = false;
-        }
-        refreshPowerBtn();
-      } else if (wasBlocked && !blocked) {
-        const st = await browser.storage.local.get(["extensionEnabled"]);
-        extensionEnabled = !!st.extensionEnabled && hasConfiguredProxy();
-        refreshPowerBtn();
-        refreshIcon();
-      }
+      const blocked = await fetchProxyControlStatus();
+      await applyProxyConflictState(blocked);
     } catch (_) {}
   }
 
@@ -1853,13 +1927,16 @@ document.addEventListener("DOMContentLoaded", async () => {
         action: "pingAllProxies",
         servers: currentProxies
       });
-      if (resp && resp.results) {
-        Object.keys(resp.results).forEach(id => {
-          currentPingResults[id] = resp.results[id];
-        });
-      }
+      const results = (resp && resp.results) || {};
+      currentProxies.forEach(p => {
+        if (results[p.id]) currentPingResults[p.id] = results[p.id];
+        else delete currentPingResults[p.id];
+      });
       showToast(I18n.t("msg_ping_done"), "success");
     } catch (e) {
+      currentProxies.forEach(p => {
+        if (currentPingResults[p.id] && currentPingResults[p.id].checking) delete currentPingResults[p.id];
+      });
       showToast(I18n.t("msg_error"), "error");
     } finally {
       isPingingProxies = false;
@@ -1930,13 +2007,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const trimmed = raw.trim();
     const rule = effectiveInputRule();
     if (!rule) {
-      const h = hostOfRule(trimmed) || normalize(trimmed);
-      const isIp = isIpHost(h);
-      let msg = !trimmed ? I18n.t("hint_empty_rule") : /\s/.test(trimmed) ? I18n.t("hint_no_spaces") : hasNonLatin(trimmed) ? I18n.t("hint_latin_only") : I18n.t("hint_dot_required");
-      if (trimmed && h && !isIp && h.indexOf(".") >= 0 && HostRules.hasValidTld && !HostRules.hasValidTld(h)) {
-        msg = I18n.t("hint_invalid_tld");
-      }
-      return flash(msg, "#ff6b6b");
+      return flash(invalidHostHint(trimmed), "#ff6b6b");
     }
     const existing = existingUserRule(rule);
     armDomainRowAnimation();
@@ -2152,7 +2223,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           if (st && Array.isArray(st.proxyLists)) currentLists = st.proxyLists;
         } catch (_) {}
         flash(existing ? I18n.t("msg_saved") : I18n.t("msg_list_added"));
-        showListsMain();
+        showListsMain(true);
       } else flashError(res && res.error, res && res.code);
     } catch (e) {
       flashError(e);
@@ -2170,7 +2241,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (!result || !result.success) throw responseError(result);
       currentLists = currentLists.filter(x => x.id !== editingListId);
       flash(I18n.t("msg_deleted"));
-      showListsMain();
+      showListsMain(true);
     } catch (error) {
       flashError(error);
     }
@@ -2224,7 +2295,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (els.mainWildcard) els.mainWildcard.classList.add("active");
       val = val.slice(2);
     }
-    els.domainInput.value = val;
+    if (els.domainInput.value !== val) els.domainInput.value = val;
     const h = hostOfRule(val);
     if (h) {
       pageHost = h;
@@ -2381,6 +2452,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (e.key === "Escape") {
       if (els.infoModal && els.infoModal.classList.contains("open")) {
         closeInfoModal();
+      } else if (els.listDomainsModal && els.listDomainsModal.classList.contains("open")) {
+        closeListDomainsModal();
       } else if (domainsPanelOpen) {
         closeDomainsPanel();
       }
@@ -2395,20 +2468,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   browser.storage.onChanged.addListener((c, a) => {
     if (a !== "local") return;
+    let needIconRefresh = false;
     if (c.proxyRules) {
       currentRules = c.proxyRules.newValue || [];
-      refreshIcon();
+      needIconRefresh = true;
     }
     if (c.directRules) {
       currentDirect = c.directRules.newValue || [];
-      refreshIcon();
+      needIconRefresh = true;
     }
     if (c.proxyLists) {
       currentLists = c.proxyLists.newValue || [];
       renderLists();
       lastCover = { host: "", listed: false, listedParent: false, listedParentRule: "", listName: "" };
-      refreshIcon();
+      needIconRefresh = true;
     }
+    if (needIconRefresh) refreshIcon();
     if (c.proxyServers) {
       currentProxies = Array.isArray(c.proxyServers.newValue) ? c.proxyServers.newValue : [];
       renderProxies();
@@ -2428,12 +2503,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!el) return;
     el.addEventListener("input", () => {
       if (el === els.pHost || el === els.pPort) el.classList.remove("invalid");
-      saveFormDraft();
+      scheduleSaveFormDraft();
     });
     el.addEventListener("change", () => {
       if (el === els.pHost || el === els.pPort) el.classList.remove("invalid");
       saveFormDraft();
     });
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (draftSaveTimer) saveFormDraft();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && draftSaveTimer) saveFormDraft();
   });
 
   await loadState();

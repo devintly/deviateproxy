@@ -43,4 +43,13 @@ const probe = api.generateProbePac({ 1: "PROXY 127.0.0.1:8080" });
 assert(probe.includes("FindProxyForURL"), "probe PAC");
 assert(probe.includes("PROXY 127.0.0.1:8080"), "probe proxy string");
 
+// Проверяем выполнение сгенерированного PAC: Object.prototype, неизвестный probeId, IPv6 без dnsResolve
+const pacEnv = { dnsResolve: () => { throw new Error("dnsResolve must not be called for IPv6"); } };
+vm.createContext(pacEnv);
+vm.runInContext(pac, pacEnv);
+assert(pacEnv.FindProxyForURL("https://constructor.com/", "constructor.com") === "DIRECT", "Object.prototype key must be DIRECT");
+assert(pacEnv.FindProxyForURL("https://toString/", "toString") === "DIRECT", "toString must be DIRECT");
+assert(pacEnv.FindProxyForURL("http://cp.cloudflare.com/generate_204?__deviate_probe=999", "cp.cloudflare.com") === "PROXY 0.0.0.0:0", "unknown probeId must fail");
+assert(pacEnv.FindProxyForURL("https://[2001:db8::1]/", "[2001:db8::1]") === "DIRECT", "IPv6 must not call dnsResolve");
+
 console.log("test-generate-pac: ok");

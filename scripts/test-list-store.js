@@ -77,11 +77,18 @@ const send = msg => {
   res = await send({ action: "refreshLists" });
   assert(res.success && res.updated === 0 && res.failed === 0, "bulk refresh skips lists without url");
 
-  // Локальный список сохраняет маски ровно в том виде, в котором их ввели.
+  // Локальный список сохраняет маски ровно в том виде, в котором их ввели,
+  // и очищает устаревшие PAC-поля при перезаписи.
+  local.packed = { com: { "5": "abcde" } };
+  local.patterns = { a: "b" };
+  local.threePart = "ru";
+  local.extra = ["old.com"];
+  local.lastAttemptAt = 12345;
   res = await send({ action: "saveLocalList", id: local.id, name: "Маски", domains: ["*.example.com", "plain.org"] });
   assert(res.success, "local list with masks must save");
   assert(lists.all()[0].domains.join(",") === "*.example.com,plain.org", "masks must survive the save, got " + lists.all()[0].domains.join(","));
   assert(stored.proxyLists[0].domains[0] === "*.example.com", "masks must reach storage");
+  assert(lists.all()[0].packed === undefined && lists.all()[0].extra === undefined && lists.all()[0].lastAttemptAt === undefined, "saveLocalList must clear stale remote fields");
 
   // Скачивание: маршрут запрашивается явно, offscreen/воркер закрывается после.
   const afterBeforeFetch = calls.after;

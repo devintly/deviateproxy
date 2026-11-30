@@ -3,7 +3,9 @@ const PROBE_HOST = "cp.cloudflare.com";
 // Проверка «свои страницы» идёт на каждый запрос, поэтому база берётся один раз.
 const OWN_PAGE_BASE = browser.runtime.getURL("");
 const DNS_CACHE_TTL_MS = 60000;
+const DNS_ERROR_TTL_MS = 5000;
 const DNS_CACHE_LIMIT = 512;
+const DIRECT_PROXY = Object.freeze({ type: "direct" });
 
 let proxyConfig = ProxyConfig.emptyConfig();
 let proxyServers = [];
@@ -13,7 +15,7 @@ let extensionEnabled = false;
 let disabledByConflict = false;
 let maps = HostRules.rebuildMaps([], [], []);
 let hasIps = false;
-let ffProxy = { type: "direct" };
+let ffProxy = DIRECT_PROXY;
 let initialized = false;
 
 const dnsCache = new Map();
@@ -89,26 +91,34 @@ function syncStateFromSettings(settings) {
 
 function decideProxySync(host, tabId) {
   const route = ListUpdate.fetchRouteOverride(host, tabId, fetchDirectHosts, fetchProxyHosts);
-  if (route === "direct") return { type: "direct" };
+  if (route === "direct") return DIRECT_PROXY;
   if (route === "proxy") return ffProxy;
-  if (!extensionEnabled) return { type: "direct" };
-  if (HostRules.isDirectHost(host, maps)) return { type: "direct" };
+  if (!extensionEnabled) return DIRECT_PROXY;
+  if (HostRules.isDirectHost(host, maps)) return DIRECT_PROXY;
   if (HostRules.isProxiedHost(host, maps)) return ffProxy;
   return null;
+}
+
+function setDnsCache(host, addrs, ttl) {
+  if (dnsCache.size >= DNS_CACHE_LIMIT) dnsCache.delete(dnsCache.keys().next().value);
+  dnsCache.set(host, { t: Date.now(), ttl, addrs });
 }
 
 function resolveDns(host) {
   const now = Date.now();
   const hit = dnsCache.get(host);
-  if (hit && now - hit.t < DNS_CACHE_TTL_MS) return Promise.resolve(hit.addrs);
+  if (hit && now - hit.t < hit.ttl) {
+    dnsCache.delete(host);
+    dnsCache.set(host, hit);
+    return Promise.resolve(hit.addrs);
+  }
   if (pendingDns.has(host)) return pendingDns.get(host);
   const promise = browser.dns.resolve(host).then(rec => {
     const addrs = (rec && rec.addresses) || [];
-    if (dnsCache.size >= DNS_CACHE_LIMIT) dnsCache.delete(dnsCache.keys().next().value);
-    dnsCache.set(host, { t: Date.now(), addrs });
+    setDnsCache(host, addrs, DNS_CACHE_TTL_MS);
     return addrs;
   }).catch(() => {
-    dnsCache.set(host, { t: Date.now(), addrs: [] });
+    setDnsCache(host, [], DNS_ERROR_TTL_MS);
     return [];
   }).finally(() => pendingDns.delete(host));
   pendingDns.set(host, promise);
@@ -116,21 +126,19 @@ function resolveDns(host) {
 }
 
 function handleProxyRequest(requestInfo) {
-  if (HostRules.isOwnPage(requestInfo && requestInfo.url, OWN_PAGE_BASE)) return { type: "direct" };
-  let host = "", parsed = null;
-  try {
-    parsed = new URL(requestInfo.url);
-    host = parsed.hostname.toLowerCase();
-  } catch (_) { return { type: "direct" }; }
-  if (!host) return { type: "direct" };
+  if (HostRules.isOwnPage(requestInfo && requestInfo.url, OWN_PAGE_BASE)) return DIRECT_PROXY;
+  const host = HostRules.fastUrlHost(requestInfo && requestInfo.url);
+  if (!host) return DIRECT_PROXY;
 
   if (host === PROBE_HOST) {
-    const probeId = parsed.searchParams.get("__deviate_probe");
-    if (probeId) {
-      const target = proxyServers.find(p => String(p.id) === String(probeId));
-      if (target && target.host && target.port) return PacParse.userProxyToFirefox(target);
-      return { type: "http", host: "127.0.0.1", port: 0 };
-    }
+    try {
+      const probeId = new URL(requestInfo.url).searchParams.get("__deviate_probe");
+      if (probeId) {
+        const target = proxyServers.find(p => String(p.id) === String(probeId));
+        if (target && target.host && target.port) return PacParse.userProxyToFirefox(target);
+        return { type: "http", host: "127.0.0.1", port: 0 };
+      }
+    } catch (_) {}
   }
 
   const tabId = requestInfo.tabId;
@@ -141,23 +149,23 @@ function handleProxyRequest(requestInfo) {
 
   const sync = decideProxySync(host, tabId);
   if (sync) {
-    tabs.remember(tabId, host, sync.type !== "direct");
+    tabs.remember(tabId, host, sync.type !== "direct", true);
     return sync;
   }
   if (!hasIps || PacParse.IPV4_RE.test(host) || host.indexOf(":") >= 0) {
-    tabs.remember(tabId, host, false);
-    return { type: "direct" };
+    tabs.remember(tabId, host, false, true);
+    return DIRECT_PROXY;
   }
   return resolveDns(host).then(addrs => {
     for (let i = 0; i < addrs.length; i++) {
       const hit = decideProxySync(String(addrs[i] || "").replace(/^\[|\]$/g, ""), tabId);
       if (hit) {
-        tabs.remember(tabId, host, hit.type !== "direct");
+        tabs.remember(tabId, host, hit.type !== "direct", true);
         return hit;
       }
     }
-    tabs.remember(tabId, host, false);
-    return { type: "direct" };
+    tabs.remember(tabId, host, false, true);
+    return DIRECT_PROXY;
   });
 }
 
@@ -218,6 +226,7 @@ async function handleConflictControl(level) {
       extensionEnabled = false;
       disabledByConflict = true;
       await browser.storage.local.set({ extensionEnabled: false, disabledByConflict: true });
+      tabs.recount();
       await syncToolbarIcon();
       await tabs.refreshActiveBadge();
     }
@@ -227,6 +236,7 @@ async function handleConflictControl(level) {
       extensionEnabled = true;
       await browser.storage.local.set({ extensionEnabled: true, disabledByConflict: false });
       rebuildMaps();
+      tabs.recount();
       await syncToolbarIcon();
       await tabs.refreshActiveBadge();
     } else {
@@ -238,18 +248,23 @@ async function handleConflictControl(level) {
 
 browser.proxy.onRequest.addListener(onProxyRequest, { urls: ALL_WEB_URLS });
 
+function handleAuthRequired(details) {
+  if (!details.isProxy) return {};
+  const ch = details.challenger || {};
+  const srv = ProxyConfig.findAuthServer(proxyServers, proxyConfig, ch.host, ch.port);
+  if (!srv) return {};
+  const id = details.requestId;
+  if (proxyAuthTried.has(id)) return { cancel: true };
+  if (proxyAuthTried.size >= 200) proxyAuthTried.delete(proxyAuthTried.values().next().value);
+  proxyAuthTried.add(id);
+  return { authCredentials: { username: srv.username, password: srv.password } };
+}
+
 try {
   browser.webRequest.onAuthRequired.addListener(
     details => {
-      if (!details.isProxy) return {};
-      const ch = details.challenger || {};
-      const srv = ProxyConfig.findAuthServer(proxyServers, proxyConfig, ch.host, ch.port);
-      if (!srv) return {};
-      const id = details.requestId;
-      if (proxyAuthTried.has(id)) return { cancel: true };
-      if (proxyAuthTried.size > 200) proxyAuthTried.clear();
-      proxyAuthTried.add(id);
-      return { authCredentials: { username: srv.username, password: srv.password } };
+      if (!initialized) return initPromise.then(() => handleAuthRequired(details));
+      return handleAuthRequired(details);
     },
     { urls: ALL_WEB_URLS },
     ["blocking"]
@@ -259,6 +274,8 @@ try {
 browser.tabs.onRemoved.addListener(tabId => tabs.forget(tabId));
 
 browser.tabs.onActivated.addListener(async info => {
+  if (info.tabId == null || info.tabId < 0) return;
+  if (!initialized) await initPromise;
   try {
     const tab = await browser.tabs.get(info.tabId);
     tabs.seed(info.tabId, tab && tab.url);
@@ -266,7 +283,10 @@ browser.tabs.onActivated.addListener(async info => {
   tabs.updateBadge(info.tabId);
 });
 
-browser.tabs.onUpdated.addListener((tabId, change, tab) => tabs.handleTabUpdate(tabId, change, tab));
+browser.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (initialized) tabs.handleTabUpdate(tabId, change, tab);
+  else initPromise.then(() => tabs.handleTabUpdate(tabId, change, tab)).catch(() => {});
+});
 
 browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   initPromise.then(async () => {
@@ -331,17 +351,19 @@ browser.alarms.onAlarm.addListener(alarm => {
 
 async function handleStorageChanges(changes) {
   let need = false;
+  let enabledChanged = false;
   if (changes.disabledByConflict) disabledByConflict = !!changes.disabledByConflict.newValue;
   if (changes.proxyServers) {
     proxyServers = Array.isArray(changes.proxyServers.newValue) ? changes.proxyServers.newValue : [];
     proxyConfig = ProxyConfig.configFromServers(ProxyConfig.migrateProxyServers(proxyServers, null));
     if (!proxyConfig.host && extensionEnabled) {
       extensionEnabled = false;
+      enabledChanged = true;
       browser.storage.local.set({ extensionEnabled: false });
     }
     need = true;
   } else if (changes.proxyConfig) {
-    proxyConfig = changes.proxyConfig.newValue || proxyConfig;
+    proxyConfig = changes.proxyConfig.newValue || ProxyConfig.emptyConfig();
     need = true;
   }
   if (changes.proxyRules) { proxyRules = changes.proxyRules.newValue || []; need = true; }
@@ -349,17 +371,24 @@ async function handleStorageChanges(changes) {
   // proxyLists пишет только ListStore, он же пересобирает карты и будильник,
   // поэтому эхо собственной записи здесь игнорируется.
   if (changes.extensionEnabled) {
-    extensionEnabled = !!changes.extensionEnabled.newValue && !!proxyConfig.host;
-    need = true;
+    const nextEnabled = !!changes.extensionEnabled.newValue && !!proxyConfig.host;
+    if (nextEnabled !== extensionEnabled) {
+      extensionEnabled = nextEnabled;
+      enabledChanged = true;
+      need = true;
+    }
   }
   if (need) {
+    const prevMaps = maps;
     rebuildMaps();
+    if (enabledChanged && maps === prevMaps) tabs.recount();
     await syncToolbarIcon();
     await tabs.refreshActiveBadge();
   }
 }
 
-browser.storage.onChanged.addListener(changes => {
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
   initPromise.then(() => handleStorageChanges(changes)).catch(() => {});
 });
 
@@ -386,6 +415,7 @@ async function initBackground() {
   await tabs.restoreSession();
 
   applyMaps(HostRules.rebuildMaps(proxyRules, directRules, lists.all()));
+  tabs.recount();
   await syncToolbarIcon();
   await tabs.refreshActiveBadge();
   initialized = true;

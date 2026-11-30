@@ -116,4 +116,28 @@ assert(api.rememberHost(remembered, 1, "one.example", 1) === "one.example", "fir
 assert(api.rememberHost(remembered, 1, "one.example", 1) === "one.example", "existing host survives limit");
 assert(api.rememberHost(remembered, 1, "two.example", 1) === null, "new host rejected at limit");
 
+// fastUrlHost
+assert(api.fastUrlHost("https://Sub.Example.COM:8443/path?a=1#h") === "sub.example.com", "fastUrlHost https with port");
+assert(api.fastUrlHost("wss://ws.example.org/socket") === "ws.example.org", "fastUrlHost wss");
+assert(api.fastUrlHost("http://user:pass@auth.example.com/a") === "auth.example.com", "fastUrlHost userinfo fallback");
+assert(api.fastUrlHost("http://[2001:db8::1]:8080/") === "[2001:db8::1]", "fastUrlHost ipv6");
+assert(api.fastUrlHost("ftp://files.example.com/") === "", "fastUrlHost rejects non-web scheme");
+
+// Object.prototype ключи не должны вызывать ложных срабатываний
+const protoMaps = api.rebuildMaps([], [], []);
+assert(!api.hostIsProxied("constructor.com", true, protoMaps), "constructor.com not proxied by Object.prototype");
+assert(!api.hostIsProxied("toString", true, protoMaps), "toString not proxied");
+
+// IP-литерал в domains списка не должен попадать в suffix-карту
+const ipInList = api.rebuildMaps([], [], [{ id: "ipl", enabled: true, format: "txt", domains: ["1.2.3.4", "example.org"], ips: [], cidrs: [], updatedAt: 1 }]);
+assert(api.hostIsProxied("1.2.3.4", true, ipInList), "IP in list.domains proxied");
+assert(!ipInList.pS[".1.2.3.4"], "IP in list.domains not placed in suffix map");
+
+// Переименование списка обновляет list-ссылку в compiledLists при кэш-попадании rebuildMaps
+const beforeRename = api.rebuildMaps(["a.example"], ["b.example"], [listInput]);
+const renamedList = Object.assign({}, listInput, { name: "Renamed List" });
+const afterRename = api.rebuildMaps(["a.example"], ["b.example"], [renamedList]);
+assert(afterRename === beforeRename, "renamed list keeps cached maps");
+assert(afterRename.compiledLists[0].list.name === "Renamed List", "coverInfo sees updated list name");
+
 console.log("test-host-rules: ok");

@@ -28,7 +28,6 @@ let initialized = false;
 let offscreenCreatePromise = null;
 let proxyApplyError = "";
 let proxyApplyErrorCode = "";
-let pacCache = { key: "", code: "" };
 
 const tabs = TabTracker.create({
   api: chrome,
@@ -98,11 +97,12 @@ function proxyCallbackError() {
 }
 
 // PAC больших списков весит десятки мегабайт, и каждая установка заставляет
-// Chrome разбирать его заново, поэтому последний применённый текст запоминается.
-// null — состояние настроек ещё неизвестно, пустая строка — прокси снят.
-let appliedPac = null;
+// Chrome разбирать его заново, поэтому запоминается ключ последнего применённого PAC
+// (без удержания многомегабайтной строки в памяти).
+// null — состояние настроек ещё неизвестно, "" — прокси снят, "__fetch__"/"__probe__" — временный PAC.
+let appliedPacKey = null;
 
-function setProxyPac(data) {
+function setProxyPac(data, key) {
   return new Promise((resolve, reject) => {
     chrome.proxy.settings.set({
       value: { mode: "pac_script", pacScript: { data, mandatory: false } },
@@ -110,11 +110,11 @@ function setProxyPac(data) {
     }, () => {
       const error = proxyCallbackError();
       if (error) {
-        appliedPac = "";
+        appliedPacKey = null;
         reject(error);
         return;
       }
-      appliedPac = data;
+      appliedPacKey = key || "__custom__";
       resolve();
     });
   });
@@ -123,33 +123,38 @@ function setProxyPac(data) {
 function clearProxy() {
   return new Promise((resolve, reject) => {
     chrome.proxy.settings.clear({ scope: "regular" }, () => {
-      appliedPac = "";
       const error = proxyCallbackError();
-      if (error) reject(error);
-      else resolve();
+      if (error) {
+        appliedPacKey = null;
+        reject(error);
+      } else {
+        appliedPacKey = "";
+        resolve();
+      }
     });
   });
 }
 
-// PAC для больших списков занимает мегабайты, поэтому его текст кэшируется
-// и пересобирается только при смене правил, списков или самого прокси.
-function activePacCode() {
+function activePacKey() {
   const proxyString = ProxyConfig.pacProxyString(proxyConfig);
   const probes = ProxyConfig.buildProbeMap(proxyServers);
-  const key = `${maps.signature}|${proxyString}|${JSON.stringify(probes)}`;
-  if (pacCache.key !== key) {
-    pacCache = { key, code: GeneratePac.generatePacScript(proxyString, maps, probes) };
-  }
-  return pacCache.code;
+  return `${maps.signature}|${proxyString}|${JSON.stringify(probes)}`;
 }
 
 async function applyProxyState() {
   try {
     if (!extensionEnabled || !proxyConfig.host || Number(proxyConfig.port) <= 0) {
-      if (appliedPac !== "") await clearProxy();
+      if (appliedPacKey !== "") await clearProxy();
     } else {
-      const code = activePacCode();
-      if (code !== appliedPac) await setProxyPac(code);
+      const key = activePacKey();
+      if (key !== appliedPacKey) {
+        const code = GeneratePac.generatePacScript(
+          ProxyConfig.pacProxyString(proxyConfig),
+          maps,
+          ProxyConfig.buildProbeMap(proxyServers)
+        );
+        await setProxyPac(code, key);
+      }
     }
     if (proxyApplyError || proxyApplyErrorCode) {
       proxyApplyError = "";
@@ -212,28 +217,28 @@ async function ingestOffscreen(url, text) {
 // На время скачивания списка публикуется PAC с точечным исключением для его
 // хоста, после чего восстанавливаются обычные настройки.
 async function withFetchRoute(url, viaProxy, fn) {
-  if (viaProxy && (!proxyConfig.host || !(Number(proxyConfig.port) > 0))) {
-    throw ListUpdate.codedError("power_setup", "Сначала добавьте прокси");
-  }
-  if (!viaProxy && (!extensionEnabled || !proxyConfig.host)) return fn();
-  const host = new URL(url).hostname.toLowerCase();
-  const temporary = Object.assign({}, maps, {
-    dE: Object.assign({}, maps.dE),
-    viaProxyHosts: Object.assign({}, maps.viaProxyHosts)
-  });
-  if (viaProxy) {
-    temporary.viaProxyHosts[host] = 1;
-    delete temporary.dE[host];
-  } else {
-    delete temporary.viaProxyHosts[host];
-    temporary.dE[host] = 1;
-  }
+  const host = HostRules.fastUrlHost(url);
   return withProxyLock(async () => {
+    if (viaProxy && (!proxyConfig.host || !(Number(proxyConfig.port) > 0))) {
+      throw ListUpdate.codedError("power_setup", "Сначала добавьте прокси");
+    }
+    if (!viaProxy && (!extensionEnabled || !proxyConfig.host)) return fn();
+    const temporary = Object.assign({}, maps, {
+      dE: Object.assign(Object.create(null), maps.dE),
+      viaProxyHosts: Object.assign(Object.create(null), maps.viaProxyHosts)
+    });
+    if (viaProxy) {
+      temporary.viaProxyHosts[host] = 1;
+      delete temporary.dE[host];
+    } else {
+      delete temporary.viaProxyHosts[host];
+      temporary.dE[host] = 1;
+    }
     await setProxyPac(GeneratePac.generatePacScript(
       ProxyConfig.pacProxyString(proxyConfig),
       temporary,
       ProxyConfig.buildProbeMap(proxyServers)
-    ));
+    ), "__fetch__");
     try {
       return await fn();
     } finally {
@@ -259,20 +264,21 @@ async function pingServer(server) {
 async function pingAllServers(serversToPing) {
   const targets = (serversToPing && serversToPing.length ? serversToPing : proxyServers).filter(p => p && p.host && p.port);
   if (!targets.length) return {};
-  const wasDisabled = !extensionEnabled || !proxyConfig.host;
-  if (wasDisabled) await setProxyPac(GeneratePac.generateProbePac(ProxyConfig.buildProbeMap(targets)));
-  const results = {};
-  try {
-    (await Promise.all(targets.map(pingServer))).forEach(res => {
-      if (res && res.id != null) results[res.id] = { success: res.success, latency: res.latency };
-    });
-  } finally {
-    if (wasDisabled) {
-      if (!extensionEnabled || !proxyConfig.host) await clearProxy();
-      else await applyProxySettings();
+  return withProxyLock(async () => {
+    const wasDisabled = !extensionEnabled || !proxyConfig.host;
+    if (wasDisabled) await setProxyPac(GeneratePac.generateProbePac(ProxyConfig.buildProbeMap(targets)), "__probe__");
+    const results = {};
+    try {
+      (await Promise.all(targets.map(pingServer))).forEach(res => {
+        if (res && res.id != null) results[res.id] = { success: res.success, latency: res.latency };
+      });
+    } finally {
+      if (wasDisabled) {
+        await applyProxyState();
+      }
     }
-  }
-  return results;
+    return results;
+  });
 }
 
 async function readProxySettings() {
@@ -312,6 +318,7 @@ async function handleConflictControl(isBlocked) {
       extensionEnabled = false;
       disabledByConflict = true;
       await chrome.storage.local.set({ extensionEnabled: false, disabledByConflict: true });
+      tabs.recount();
       await syncToolbarIcon();
       tabs.refreshActiveBadge();
     }
@@ -319,10 +326,11 @@ async function handleConflictControl(isBlocked) {
     disabledByConflict = false;
     if (proxyConfig.host && Number(proxyConfig.port) > 0) {
       // Настройки могло переписать другое расширение, поэтому PAC ставим заново.
-      appliedPac = null;
+      appliedPacKey = null;
       extensionEnabled = true;
       await chrome.storage.local.set({ extensionEnabled: true, disabledByConflict: false });
       rebuildMaps();
+      tabs.recount();
       await applyProxySettings();
     } else {
       await chrome.storage.local.set({ disabledByConflict: false });
@@ -350,9 +358,7 @@ chrome.webRequest.onAuthRequired.addListener(
 chrome.webRequest.onBeforeRequest.addListener(
   details => {
     if (details.tabId == null || details.tabId < 0) return;
-    let host = "";
-    // ws:// и wss:// тоже учитываются, поэтому хост берётся напрямую из URL.
-    try { host = new URL(details.url).hostname.toLowerCase(); } catch (_) { return; }
+    const host = HostRules.fastUrlHost(details.url);
     if (!host || HostRules.isIgnoredHost(host)) return;
     const record = () => {
       if (details.type === "main_frame") tabs.handleTabUpdate(details.tabId, { url: details.url }, null);
@@ -366,7 +372,8 @@ chrome.webRequest.onBeforeRequest.addListener(
 );
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  ensureInit().then(() => tabs.handleTabUpdate(tabId, changeInfo, tab)).catch(() => {});
+  if (initialized) tabs.handleTabUpdate(tabId, changeInfo, tab);
+  else ensureInit().then(() => tabs.handleTabUpdate(tabId, changeInfo, tab)).catch(() => {});
 });
 
 chrome.tabs.onRemoved.addListener(tabId => tabs.forget(tabId));
@@ -391,7 +398,11 @@ chrome.alarms.onAlarm.addListener(async alarm => {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.target === "offscreen") return false;
   if (msg && msg.action === "getTabTarget") {
-    sendResponse(tabs.targetInfo(msg.tabId));
+    if (initialized) {
+      sendResponse(tabs.targetInfo(msg.tabId));
+      return false;
+    }
+    ensureInit().then(() => sendResponse(tabs.targetInfo(msg.tabId))).catch(() => sendResponse({}));
     return true;
   }
   if (msg && (msg.action === "getProxyStatus" || msg.action === "checkProxyControl")) {
@@ -450,12 +461,14 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== "local") return;
   await ensureInit();
   let needRebuild = false;
+  let enabledChanged = false;
   if (changes.disabledByConflict) disabledByConflict = !!changes.disabledByConflict.newValue;
   if (changes.proxyServers) {
     proxyServers = Array.isArray(changes.proxyServers.newValue) ? changes.proxyServers.newValue : [];
     proxyConfig = ProxyConfig.configFromServers(proxyServers);
     if (!proxyConfig.host && extensionEnabled) {
       extensionEnabled = false;
+      enabledChanged = true;
       chrome.storage.local.set({ extensionEnabled: false });
     }
     needRebuild = true;
@@ -469,17 +482,23 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   // proxyLists пишет только ListStore, он же пересобирает карты и будильник,
   // поэтому эхо собственной записи здесь игнорируется.
   if (changes.extensionEnabled) {
-    extensionEnabled = !!changes.extensionEnabled.newValue && !!proxyConfig.host;
-    needRebuild = true;
+    const nextEnabled = !!changes.extensionEnabled.newValue && !!proxyConfig.host;
+    if (nextEnabled !== extensionEnabled) {
+      extensionEnabled = nextEnabled;
+      enabledChanged = true;
+      needRebuild = true;
+    }
   }
   if (needRebuild) {
+    const prevMaps = maps;
     rebuildMaps();
+    if (enabledChanged && maps === prevMaps) tabs.recount();
     try { await applyProxySettings(); } catch (_) {}
   }
 });
 
 async function initBackground() {
-  const res = await chrome.storage.local.get(["proxyConfig", "proxyServers", "proxyRules", "directRules", "proxyLists", "extensionEnabled", "disabledByConflict", "proxyApplyError"]);
+  const res = await chrome.storage.local.get(["proxyConfig", "proxyServers", "proxyRules", "directRules", "proxyLists", "extensionEnabled", "disabledByConflict", "proxyApplyError", "proxyApplyErrorCode"]);
   proxyServers = ProxyConfig.migrateProxyServers(res.proxyServers, res.proxyConfig);
   proxyConfig = ProxyConfig.configFromServers(proxyServers);
   proxyRules = Array.isArray(res.proxyRules) ? res.proxyRules : [];
@@ -487,11 +506,14 @@ async function initBackground() {
   extensionEnabled = (res.extensionEnabled === undefined ? !!proxyConfig.host : !!res.extensionEnabled) && !!proxyConfig.host;
   disabledByConflict = !!res.disabledByConflict;
   proxyApplyError = String(res.proxyApplyError || "");
+  proxyApplyErrorCode = String(res.proxyApplyErrorCode || "");
 
   const loaded = lists.load(res.proxyLists);
 
   const persist = {};
-  if (!res.proxyServers || !res.proxyServers.length) persist.proxyServers = proxyServers;
+  if (proxyServers.length > 0 && (!Array.isArray(res.proxyServers) || !res.proxyServers.length)) {
+    persist.proxyServers = proxyServers;
+  }
   if (res.extensionEnabled !== extensionEnabled) persist.extensionEnabled = extensionEnabled;
   if (loaded.changed) persist.proxyLists = lists.all();
   if (Object.keys(persist).length) await chrome.storage.local.set(persist);
@@ -515,7 +537,12 @@ async function initBackground() {
 }
 
 function ensureInit() {
-  if (!initPromise) initPromise = initBackground();
+  if (!initPromise) {
+    initPromise = initBackground().catch(err => {
+      initPromise = null;
+      throw err;
+    });
+  }
   return initPromise;
 }
 

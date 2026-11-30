@@ -34,6 +34,9 @@ jobs:
           node scripts/test-list-store.js
           node scripts/test-settings-io.js
           node scripts/test-i18n-keys.js
+          node scripts/test-domain-tree.js
+          node scripts/test-tab-seeding.js
+          node scripts/test-tld-and-localhost.js
 
       - name: Package
         run: python3 scripts/package.py

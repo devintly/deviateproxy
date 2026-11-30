@@ -105,4 +105,12 @@ assert(proxyApi.hostOriginsGranted(proxyApi.HOST_ORIGINS), "exact HOST_ORIGINS i
 assert(!proxyApi.hostOriginsGranted(["https://*/*"]), "https alone is not enough");
 assert(!proxyApi.hostOriginsGranted([]), "empty origins are not granted");
 
+// findAuthServer не должен отдавать учётные данные другого сервера
+const srvNoAuth = { host: "10.0.0.1", port: 8080 };
+const srvWithAuth = { host: "10.0.0.2", port: 8080, username: "u2", password: "p2" };
+assert(proxyApi.findAuthServer([srvNoAuth, srvWithAuth], srvWithAuth, "10.0.0.1", 8080) === null, "must not leak credentials from another server");
+assert(proxyApi.findAuthServer([srvNoAuth, srvWithAuth], srvWithAuth, "10.0.0.2", 8080).username === "u2", "matching server returns credentials");
+assert(proxyApi.findAuthServer([{ host: "[::1]", port: 1080, username: "v6", password: "" }], null, "localhost", 1080).username === "v6", "username-only & IPv6/localhost match");
+assert(proxyApi.pacProxyString({ type: "http", host: "2001:db8::1", port: 8080 }) === "PROXY [2001:db8::1]:8080; DIRECT", "pacProxyString brackets IPv6");
+
 console.log("test-proxy-info: ok");
